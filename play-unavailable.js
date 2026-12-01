@@ -6,7 +6,7 @@
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.8.3";
+  const VERSION = "1.8.4";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const STORAGE_LAST_SESSION = "pu:lastSession:v1";
   const TRACK_DEFS = ["getTrack", "queryTrack", "fetchTrack", "track"];
@@ -780,7 +780,8 @@
 
   async function searchPiped(baseUrl, query) {
     const data = await fetchJsonWithTimeout(
-      `${baseUrl}/search?q=${encodeURIComponent(query)}&filter=videos`
+      `${baseUrl}/search?q=${encodeURIComponent(query)}&filter=videos`,
+      2500
     );
     const items = Array.isArray(data?.items) ? data.items : [];
     return items
@@ -801,7 +802,8 @@
 
   async function searchInvidious(baseUrl, query) {
     const data = await fetchJsonWithTimeout(
-      `${baseUrl}/api/v1/search?q=${encodeURIComponent(query)}&type=video`
+      `${baseUrl}/api/v1/search?q=${encodeURIComponent(query)}&type=video`,
+      2500
     );
     const items = Array.isArray(data) ? data : [];
     return items
@@ -920,27 +922,30 @@
     const query = [artistsText, cleanTitle].filter(Boolean).join(" ").replace(/\s+/g, " ").trim();
     if (!query) return [];
 
-    const tasks = [
-      ...PIPED_INSTANCES.map((u) => () => searchPiped(u, query)),
+    const providers = [
       ...INVIDIOUS_INSTANCES.map((u) => () => searchInvidious(u, query)),
+      ...PIPED_INSTANCES.map((u) => () => searchPiped(u, query)),
     ];
 
     const byId = new Map();
-    for (let i = 0; i < tasks.length; i += 2) {
-      const batch = tasks.slice(i, i + 2).map((fn) => fn().catch(() => []));
-      const results = await Promise.all(batch);
-      for (const list of results) {
-        for (const item of list) {
-          if (!byId.has(item.videoId)) {
-            byId.set(item.videoId, item);
-          }
-        }
+    try {
+      const winner = await Promise.any(
+        providers.map(async (fn) => {
+          const list = await fn();
+          if (!list || !list.length) throw new Error("Empty search result");
+          return list;
+        })
+      );
+      for (const item of winner) {
+        if (!byId.has(item.videoId)) byId.set(item.videoId, item);
       }
-      if (byId.size >= 5) break;
-    }
+    } catch {}
 
     const scored = Array.from(byId.values())
-      .map((cand) => ({ ...cand, score: scoreYouTubeCandidate(cand, meta) }))
+      .map((cand) => {
+        const score = scoreYouTubeCandidate(cand, meta);
+        return { ...cand, score };
+      })
       .sort((a, b) => b.score - a.score);
     const titleMatchedOnly = scored.filter((c) => c._titleMatched !== false);
     const ranked = (titleMatchedOnly.length ? titleMatchedOnly : scored).slice(0, 6);
