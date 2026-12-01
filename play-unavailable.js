@@ -6,7 +6,7 @@
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.8.4";
+  const VERSION = "1.8.5";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const STORAGE_LAST_SESSION = "pu:lastSession:v1";
   const TRACK_DEFS = ["getTrack", "queryTrack", "fetchTrack", "track"];
@@ -2076,7 +2076,7 @@
     }
 
     const tryInstance = async (baseUrl) => {
-      const data = await fetchJsonWithTimeout(`${baseUrl}/api/v1/videos/${encodeURIComponent(videoId)}`, 2500);
+      const data = await fetchJsonWithTimeout(`${baseUrl}/api/v1/videos/${encodeURIComponent(videoId)}`, 4000);
       const fmts = Array.isArray(data?.adaptiveFormats) ? data.adaptiveFormats : [];
       const webmAudios = fmts
         .filter((f) => f?.url && String(f.type || "").toLowerCase().includes("audio/webm"))
@@ -2157,6 +2157,10 @@
       lastClockBaseAt = now;
       updateProgressUi();
       persistLastSession(false);
+      if (ytReady && ytPlaying && a.currentTime >= 2 && activeSession && !activeSession._prefetchedNext) {
+        activeSession._prefetchedNext = true;
+        prefetchUpcomingUnavailable();
+      }
     });
 
     a.addEventListener("ended", () => {
@@ -2729,7 +2733,7 @@
     const upcomingUnavail = ctx.items
       .slice(curPos + 1, curPos + 15)
       .filter((it) => it.isPlayable === false && isTrackUri(it.uri))
-      .slice(0, 2);
+      .slice(0, 1);
     if (!upcomingUnavail.length) return;
 
     prefetchInFlight = true;
@@ -2818,7 +2822,7 @@
 
     const fastSpotifyAlt = Promise.race([
       findPlayableSpotifyMatch(meta).catch(() => null),
-      new Promise((resolve) => setTimeout(() => resolve(null), 900)),
+      new Promise((resolve) => setTimeout(() => resolve(null), 450)),
     ]);
 
     const [spotifyAlt, rawCandidates] = await Promise.all([
@@ -2849,7 +2853,6 @@
     activeSession.candIndex = 0;
     loadYouTubeCandidate(usable[0]);
     persistLastSession(true);
-    setTimeout(prefetchUpcomingUnavailable, 500);
   }
 
   function playTrackFromRow(row) {
