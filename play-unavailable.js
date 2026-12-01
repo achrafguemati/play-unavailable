@@ -1,12 +1,12 @@
 // NAME: Play Unavailable
 // AUTHOR: achrafguemati
-// DESCRIPTION: Make greyed-out and unavailable Spotify tracks play seamlessly right through Spotify's native bottom Playbar.
+// DESCRIPTION: Play greyed-out and unavailable Spotify tracks seamlessly using Spotify's native bottom Playbar with zero extra UI clutter.
 
 (function PlayUnavailable() {
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.1.0";
+  const VERSION = "1.2.0";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const TRACK_DEFS = ["getTrack", "queryTrack", "fetchTrack", "track"];
   const SEARCH_DEFS = ["searchDesktop", "searchModalResults", "searchTracks"];
@@ -68,14 +68,10 @@
     "#shorts",
   ];
 
-  const ICON_PLAY =
-    '<svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M3 1.713a.7.7 0 0 1 1.05-.607l10.89 6.288a.7.7 0 0 1 0 1.212L4.05 14.894A.7.7 0 0 1 3 14.288z"></path></svg>';
-  const ICON_PAUSE =
-    '<svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M2.7 1a.7.7 0 0 0-.7.7v12.6a.7.7 0 0 0 .7.7h2.6a.7.7 0 0 0 .7-.7V1.7a.7.7 0 0 0-.7-.7H2.7zm8 0a.7.7 0 0 0-.7.7v12.6a.7.7 0 0 0 .7.7h2.6a.7.7 0 0 0 .7-.7V1.7a.7.7 0 0 0-.7-.7h-2.6z"></path></svg>';
-  const ICON_PREV =
-    '<svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M3.3 1a.7.7 0 0 1 .7.7v5.15l9.95-5.744a.7.7 0 0 1 1.05.606v12.575a.7.7 0 0 1-1.05.607L4 9.149V14.3a.7.7 0 0 1-.7.7H1.7a.7.7 0 0 1-.7-.7V1.7a.7.7 0 0 1 .7-.7h1.6z"></path></svg>';
-  const ICON_NEXT =
-    '<svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M12.7 1a.7.7 0 0 0-.7.7v5.15L2.05 1.107A.7.7 0 0 0 1 1.712v12.575a.7.7 0 0 0 1.05.607L12 9.149V14.3a.7.7 0 0 0 .7.7h1.6a.7.7 0 0 0 .7-.7V1.7a.7.7 0 0 0-.7-.7h-1.6z"></path></svg>';
+  const ICON_PLAY_SVG =
+    '<svg role="img" aria-hidden="true" viewBox="0 0 16 16" width="16" height="16" fill="currentColor"><path d="M3 1.713a.7.7 0 0 1 1.05-.607l10.89 6.288a.7.7 0 0 1 0 1.212L4.05 14.894A.7.7 0 0 1 3 14.288z"></path></svg>';
+  const ICON_PAUSE_SVG =
+    '<svg role="img" aria-hidden="true" viewBox="0 0 16 16" width="16" height="16" fill="currentColor"><path d="M2.7 1a.7.7 0 0 0-.7.7v12.6a.7.7 0 0 0 .7.7h2.6a.7.7 0 0 0 .7-.7V1.7a.7.7 0 0 0-.7-.7H2.7zm8 0a.7.7 0 0 0-.7.7v12.6a.7.7 0 0 0 .7.7h2.6a.7.7 0 0 0 .7-.7V1.7a.7.7 0 0 0-.7-.7h-2.6z"></path></svg>';
 
   const trackCache = new Map();
   const metadataCache = new Map();
@@ -83,7 +79,7 @@
   let contextMenuRegistered = false;
   let routeListenerAttached = false;
   let playerSyncAttached = false;
-  let barUi = null;
+  let barMirrors = null;
   let ytHost = null;
   let ytFrame = null;
   let ytReady = false;
@@ -140,6 +136,7 @@
 
   function getStyles() {
     return `
+      /* Un-grey unavailable rows smoothly to match normal default rows */
       [data-pu-unplayable="true"] > div,
       [data-pu-unplayable="true"] .main-trackList-trackListRow {
         opacity: 1 !important;
@@ -152,61 +149,33 @@
       [data-pu-unplayable="true"] [class*="rowTitle"] {
         color: var(--spice-text, #ffffff) !important;
       }
+      [data-pu-active-row="true"] .main-trackList-rowMainContentTitle,
+      [data-pu-active-row="true"] [class*="rowTitle"] {
+        color: var(--spice-button, #1ed760) !important;
+      }
+      /* Replace unavailable padlock icon cleanly with Spotify's default play triangle */
       [data-pu-unplayable="true"] .main-trackList-rowImagePlayButton {
         pointer-events: auto !important;
         cursor: pointer !important;
-        opacity: 1 !important;
+        color: #ffffff !important;
       }
-      [data-pu-unplayable="true"]:hover .main-trackList-rowImagePlayButton {
-        color: #1ed760 !important;
+      [data-pu-unplayable="true"] .main-trackList-rowImagePlayButton svg {
+        display: none !important;
       }
-      .pu-row-badge {
-        display: inline-flex;
-        align-items: center;
-        gap: 4px;
-        margin-right: 10px;
-        padding: 3px 9px;
-        border-radius: 999px;
-        border: 1px solid rgba(30, 215, 96, 0.45);
-        background: rgba(30, 215, 96, 0.14);
-        color: #1ed760;
-        font-size: 11px;
-        font-weight: 700;
-        letter-spacing: 0.03em;
-        cursor: pointer;
-        line-height: 1.4;
-        flex-shrink: 0;
-        transition: background 120ms ease, transform 120ms ease, border-color 120ms ease;
+      [data-pu-unplayable="true"] .main-trackList-rowImagePlayButton::after {
+        content: "";
+        display: block;
+        width: 16px;
+        height: 16px;
+        margin: auto;
+        background-color: currentColor;
+        -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3 1.713a.7.7 0 0 1 1.05-.607l10.89 6.288a.7.7 0 0 1 0 1.212L4.05 14.894A.7.7 0 0 1 3 14.288z'/%3E%3C/svg%3E") no-repeat center / contain;
       }
-      .pu-row-badge:hover {
-        background: rgba(30, 215, 96, 0.28);
-        border-color: #1ed760;
-        transform: translateY(-1px);
+      [data-pu-active-row="true"][data-pu-playing="true"] .main-trackList-rowImagePlayButton::after {
+        -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M2.7 1a.7.7 0 0 0-.7.7v12.6a.7.7 0 0 0 .7.7h2.6a.7.7 0 0 0 .7-.7V1.7a.7.7 0 0 0-.7-.7H2.7zm8 0a.7.7 0 0 0-.7.7v12.6a.7.7 0 0 0 .7.7h2.6a.7.7 0 0 0 .7-.7V1.7a.7.7 0 0 0-.7-.7h-2.6z'/%3E%3C/svg%3E") no-repeat center / contain;
       }
-      .pu-row-badge.pu-active {
-        background: #1ed760;
-        color: #000000;
-      }
-      .pu-trackpage-btn {
-        display: inline-flex;
-        align-items: center;
-        gap: 8px;
-        height: 44px;
-        padding: 0 18px;
-        border-radius: 999px;
-        border: none;
-        background: #1ed760;
-        color: #000000;
-        font-size: 13px;
-        font-weight: 700;
-        cursor: pointer;
-        margin-left: 12px;
-        transition: transform 120ms ease, background 120ms ease;
-      }
-      .pu-trackpage-btn:hover {
-        background: #3be477;
-        transform: scale(1.03);
-      }
+
+      /* Invisible background player host inside viewport so Chromium never throttles audio */
       .pu-yt-host {
         position: fixed;
         right: 0;
@@ -223,32 +192,27 @@
         height: 180px;
         border: 0;
       }
-      body.pu-active-bar .main-nowPlayingBar-left > :not(.pu-nowplaying) {
-        display: none !important;
-      }
-      body.pu-active-bar .main-nowPlayingBar-center > :not(.pu-player-controls) {
-        display: none !important;
-      }
-      .pu-nowplaying,
-      .pu-player-controls {
+
+      /* Mirror slots injected unobtrusively into Spotify's real Playbar when pu-active-bar is on */
+      .pu-mirror-left,
+      .pu-mirror-play,
+      .pu-mirror-pos,
+      .pu-mirror-dur,
+      .pu-mirror-bar {
         display: none;
       }
-      body.pu-active-bar .pu-nowplaying {
+
+      body.pu-active-bar .main-nowPlayingBar-left > :not(.pu-mirror-left) {
+        display: none !important;
+      }
+      body.pu-active-bar .pu-mirror-left {
         display: flex;
         align-items: center;
         gap: 12px;
         min-width: 0;
         padding-left: 8px;
       }
-      body.pu-active-bar .pu-player-controls {
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        justify-content: center;
-        width: 100%;
-        gap: 6px;
-      }
-      .pu-np-cover {
+      .pu-ml-cover {
         width: 56px;
         height: 56px;
         border-radius: 4px;
@@ -256,148 +220,101 @@
         background: #282828;
         flex-shrink: 0;
       }
-      .pu-np-info {
+      .pu-ml-info {
         min-width: 0;
         display: flex;
         flex-direction: column;
         gap: 2px;
       }
-      .pu-np-title {
+      .pu-ml-title {
         font-size: 14px;
-        font-weight: 500;
+        font-weight: 400;
         color: var(--spice-text, #ffffff);
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
-        cursor: pointer;
         text-decoration: none;
+        cursor: pointer;
       }
-      .pu-np-title:hover {
+      .pu-ml-title:hover {
         text-decoration: underline;
       }
-      .pu-np-artist {
+      .pu-ml-artist {
         font-size: 12px;
         color: var(--spice-subtext, #b3b3b3);
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
       }
-      .pu-np-extras {
-        display: inline-flex;
-        align-items: center;
-        gap: 4px;
-        margin-left: 4px;
-        opacity: 0.75;
-        transition: opacity 120ms ease;
+
+      body.pu-active-bar [data-testid="control-button-playpause"] {
+        display: none !important;
       }
-      .pu-np-extras:hover {
-        opacity: 1;
-      }
-      .pu-np-chip {
-        border: none;
-        background: transparent;
-        color: var(--spice-subtext, #b3b3b3);
-        font-size: 12px;
-        cursor: pointer;
-        padding: 2px 5px;
-        border-radius: 4px;
-        line-height: 1;
-      }
-      .pu-np-chip:hover:not(:disabled) {
-        color: #ffffff;
-        background: rgba(255, 255, 255, 0.1);
-      }
-      .pu-np-chip:disabled {
-        opacity: 0.35;
-        cursor: default;
-      }
-      .pu-np-match {
-        font-size: 11px;
-        color: var(--spice-subtext, #b3b3b3);
-        font-variant-numeric: tabular-nums;
-      }
-      .pu-pc-buttons {
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        gap: 16px;
-      }
-      .pu-pc-icon {
-        width: 32px;
-        height: 32px;
-        border: none;
-        background: transparent;
-        color: var(--spice-subtext, #b3b3b3);
+      body.pu-active-bar .pu-mirror-play {
         display: inline-flex;
         align-items: center;
         justify-content: center;
-        cursor: pointer;
-        border-radius: 50%;
-        transition: color 100ms ease, transform 100ms ease;
-      }
-      .pu-pc-icon:hover:not(:disabled) {
-        color: var(--spice-text, #ffffff);
-      }
-      .pu-pc-icon:disabled {
-        opacity: 0.35;
-        cursor: default;
-      }
-      .pu-pc-play {
         width: 32px;
         height: 32px;
         border-radius: 50%;
         border: none;
-        background: var(--spice-text, #ffffff);
+        background: #ffffff;
         color: #000000;
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
         cursor: pointer;
+        flex-shrink: 0;
         transition: transform 80ms ease;
       }
-      .pu-pc-play:hover {
+      body.pu-active-bar .pu-mirror-play:hover {
         transform: scale(1.06);
       }
-      .pu-pc-progress-row {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        width: 100%;
+
+      body.pu-active-bar [data-testid="playback-position"]:not(.pu-mirror-pos),
+      body.pu-active-bar [data-testid="playback-duration"]:not(.pu-mirror-dur) {
+        display: none !important;
       }
-      .pu-pc-time {
-        min-width: 36px;
-        font-size: 11px;
+      body.pu-active-bar .pu-mirror-pos,
+      body.pu-active-bar .pu-mirror-dur {
+        display: block;
+        min-width: 40px;
+        font-size: 12px;
         color: var(--spice-subtext, #b3b3b3);
         font-variant-numeric: tabular-nums;
-        text-align: center;
       }
-      .pu-pc-bar {
-        position: relative;
-        flex: 1;
-        height: 12px;
+      body.pu-active-bar .pu-mirror-pos {
+        text-align: right;
+      }
+      body.pu-active-bar .pu-mirror-dur {
+        text-align: left;
+      }
+
+      body.pu-active-bar [data-testid="playback-progressbar"] > :not(.pu-mirror-bar) {
+        display: none !important;
+      }
+      body.pu-active-bar .pu-mirror-bar {
         display: flex;
         align-items: center;
+        width: 100%;
+        height: 12px;
         cursor: pointer;
       }
-      .pu-pc-track {
+      .pu-mb-track {
         position: relative;
         width: 100%;
         height: 4px;
         border-radius: 2px;
         background: rgba(255, 255, 255, 0.3);
-        overflow: visible;
       }
-      .pu-pc-fill {
+      .pu-mb-fill {
         position: relative;
         height: 100%;
         width: 0%;
         border-radius: 2px;
-        background: var(--spice-text, #ffffff);
+        background: #ffffff;
       }
-      .pu-pc-bar:hover .pu-pc-fill {
+      .pu-mirror-bar:hover .pu-mb-fill {
         background: #1ed760;
       }
-      .pu-pc-thumb {
+      .pu-mb-thumb {
         position: absolute;
         right: -6px;
         top: 50%;
@@ -410,7 +327,7 @@
         opacity: 0;
         transition: opacity 100ms ease;
       }
-      .pu-pc-bar:hover .pu-pc-thumb {
+      .pu-mirror-bar:hover .pu-mb-thumb {
         opacity: 1;
       }
     `;
@@ -803,7 +720,8 @@
       if (row.dataset.puUnplayable) {
         delete row.dataset.puUnplayable;
         delete row.dataset.puUri;
-        row.querySelector(".pu-row-badge")?.remove();
+        delete row.dataset.puActiveRow;
+        delete row.dataset.puPlaying;
       }
       return;
     }
@@ -814,22 +732,8 @@
     if (fiber && typeof fiber.index === "number") row.dataset.puIndex = String(fiber.index);
 
     if (playBtn) {
-      const songTitle = metadataCache.get(uri)?.name || "unavailable track";
+      const songTitle = metadataCache.get(uri)?.name || "track";
       playBtn.setAttribute("title", `Play ${songTitle}`);
-    }
-
-    if (!row.querySelector(".pu-row-badge")) {
-      const endSection = row.querySelector(".main-trackList-rowSectionEnd");
-      const targetContainer = endSection || row.querySelector(".main-trackList-rowMainContent");
-      if (targetContainer) {
-        const badge = document.createElement("button");
-        badge.type = "button";
-        badge.className = "pu-row-badge";
-        badge.title = "Play unavailable song";
-        badge.textContent = "▶ Play";
-        if (endSection) endSection.insertBefore(badge, endSection.firstChild);
-        else targetContainer.appendChild(badge);
-      }
     }
   }
 
@@ -839,62 +743,21 @@
       decorateRow(row);
     }
     refreshRowActiveStates();
-    void maybeDecorateTrackPage();
   }
 
   function refreshRowActiveStates() {
     const activeUri = activeSession?.meta?.uri || "";
-    const badges = document.querySelectorAll(".pu-row-badge");
-    for (const badge of badges) {
-      const row = badge.closest('[role="row"][data-pu-uri]');
-      const isActive = Boolean(activeUri && row?.dataset.puUri === activeUri);
-      badge.classList.toggle("pu-active", isActive);
-      badge.textContent = isActive ? (ytPlaying ? "❚❚ Playing" : "▶ Paused") : "▶ Play";
-    }
-  }
-
-  async function maybeDecorateTrackPage() {
-    const path = Spicetify?.Platform?.History?.location?.pathname || "";
-    const actionRow = document.querySelector('main [data-testid="action-bar-row"]');
-    if (!actionRow) return;
-
-    const trackMatch = path.match(/^\/track\/([A-Za-z0-9]{22})$/);
-    let targetUri = trackMatch ? `spotify:track:${trackMatch[1]}` : null;
-
-    if (!targetUri && path.startsWith("/album/")) {
-      const rows = document.querySelectorAll('main [role="row"][aria-rowindex]:not(.main-trackList-trackListHeaderRow)');
-      if (rows.length === 1 && rows[0].dataset.puUnplayable === "true") {
-        targetUri = rows[0].dataset.puUri || null;
+    const rows = document.querySelectorAll('main [role="row"][data-pu-unplayable="true"]');
+    for (const row of rows) {
+      const isActive = Boolean(activeUri && row.dataset.puUri === activeUri);
+      if (isActive) {
+        row.dataset.puActiveRow = "true";
+        row.dataset.puPlaying = ytPlaying ? "true" : "false";
+      } else {
+        delete row.dataset.puActiveRow;
+        delete row.dataset.puPlaying;
       }
     }
-
-    const existing = actionRow.querySelector(".pu-trackpage-btn");
-    if (!targetUri) {
-      existing?.remove();
-      return;
-    }
-
-    const meta = await getTrackMetadata(targetUri);
-    if (meta.playable !== false) {
-      existing?.remove();
-      return;
-    }
-    if (existing) {
-      existing.dataset.puUri = targetUri;
-      return;
-    }
-
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "pu-trackpage-btn";
-    btn.dataset.puUri = targetUri;
-    btn.textContent = "▶ Play";
-    btn.addEventListener("click", (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      void playTrackUri(targetUri, {});
-    });
-    actionRow.appendChild(btn);
   }
 
   function postYtCommand(func, args = []) {
@@ -927,78 +790,76 @@
     }
   }
 
-  function ensurePlaybarMount() {
+  /**
+   * Inject mirror slots inside Spotify's REAL bottom Playbar controls without mutating React nodes.
+   */
+  function ensurePlaybarMirrors() {
     const bar = document.querySelector('[data-testid="now-playing-bar"]');
-    const leftSlot = bar?.querySelector(".main-nowPlayingBar-left");
-    const centerSlot = bar?.querySelector(".main-nowPlayingBar-center");
-    if (!leftSlot || !centerSlot) return null;
+    if (!bar) return null;
 
-    if (barUi && leftSlot.contains(barUi.npRoot) && centerSlot.contains(barUi.pcRoot)) {
-      return barUi;
+    const leftSlot = bar.querySelector(".main-nowPlayingBar-left");
+    const genControls = bar.querySelector('[data-testid="general-controls"]');
+    const playPauseNative = bar.querySelector('[data-testid="control-button-playpause"]');
+    const posNative = bar.querySelector('[data-testid="playback-position"]:not(.pu-mirror-pos)');
+    const durNative = bar.querySelector('[data-testid="playback-duration"]:not(.pu-mirror-dur)');
+    const progWrap = bar.querySelector('[data-testid="playback-progressbar"]');
+
+    if (!leftSlot || !genControls || !playPauseNative || !posNative || !durNative || !progWrap) {
+      return null;
     }
 
-    barUi?.npRoot?.remove();
-    barUi?.pcRoot?.remove();
+    if (
+      barMirrors &&
+      leftSlot.contains(barMirrors.leftRoot) &&
+      genControls.contains(barMirrors.playBtn) &&
+      progWrap.contains(barMirrors.progBar)
+    ) {
+      return barMirrors;
+    }
 
-    const npRoot = document.createElement("div");
-    npRoot.className = "pu-nowplaying";
-    npRoot.innerHTML = `
-      <img class="pu-np-cover" alt="" />
-      <div class="pu-np-info">
-        <a class="pu-np-title" href="#"></a>
-        <div class="pu-np-artist"></div>
-      </div>
-      <div class="pu-np-extras" title="Alternative playback controls">
-        <button type="button" class="pu-np-chip pu-match-prev" title="Previous match">‹</button>
-        <span class="pu-np-match">1/1</span>
-        <button type="button" class="pu-np-chip pu-match-next" title="Next match">›</button>
-        <button type="button" class="pu-np-chip pu-btn-open" title="Open on YouTube">↗</button>
-        <button type="button" class="pu-np-chip pu-btn-stop" title="Stop">✕</button>
-      </div>
-    `;
-    leftSlot.appendChild(npRoot);
+    barMirrors?.leftRoot?.remove();
+    barMirrors?.playBtn?.remove();
+    barMirrors?.posEl?.remove();
+    barMirrors?.durEl?.remove();
+    barMirrors?.progBar?.remove();
 
-    const pcRoot = document.createElement("div");
-    pcRoot.className = "pu-player-controls";
-    pcRoot.innerHTML = `
-      <div class="pu-pc-buttons">
-        <button type="button" class="pu-pc-icon pu-btn-prev" aria-label="Previous" title="Previous">${ICON_PREV}</button>
-        <button type="button" class="pu-pc-play pu-btn-toggle" aria-label="Play" title="Play / Pause">${ICON_PLAY}</button>
-        <button type="button" class="pu-pc-icon pu-btn-next" aria-label="Next" title="Next">${ICON_NEXT}</button>
-      </div>
-      <div class="pu-pc-progress-row">
-        <span class="pu-pc-time pu-cur-time">0:00</span>
-        <div class="pu-pc-bar" role="slider" aria-label="Change progress">
-          <div class="pu-pc-track">
-            <div class="pu-pc-fill"><div class="pu-pc-thumb"></div></div>
-          </div>
-        </div>
-        <span class="pu-pc-time pu-tot-time">0:00</span>
+    const leftRoot = document.createElement("div");
+    leftRoot.className = "pu-mirror-left";
+    leftRoot.innerHTML = `
+      <img class="pu-ml-cover" alt="" />
+      <div class="pu-ml-info">
+        <a class="pu-ml-title" href="#"></a>
+        <div class="pu-ml-artist"></div>
       </div>
     `;
-    centerSlot.appendChild(pcRoot);
+    leftSlot.appendChild(leftRoot);
 
-    const ui = {
-      npRoot,
-      pcRoot,
-      cover: npRoot.querySelector(".pu-np-cover"),
-      title: npRoot.querySelector(".pu-np-title"),
-      artist: npRoot.querySelector(".pu-np-artist"),
-      matchPrev: npRoot.querySelector(".pu-match-prev"),
-      matchNext: npRoot.querySelector(".pu-match-next"),
-      matchLabel: npRoot.querySelector(".pu-np-match"),
-      openBtn: npRoot.querySelector(".pu-btn-open"),
-      stopBtn: npRoot.querySelector(".pu-btn-stop"),
-      prevBtn: pcRoot.querySelector(".pu-btn-prev"),
-      toggleBtn: pcRoot.querySelector(".pu-btn-toggle"),
-      nextBtn: pcRoot.querySelector(".pu-btn-next"),
-      curTime: pcRoot.querySelector(".pu-cur-time"),
-      totTime: pcRoot.querySelector(".pu-tot-time"),
-      progBar: pcRoot.querySelector(".pu-pc-bar"),
-      progFill: pcRoot.querySelector(".pu-pc-fill"),
-    };
+    const playBtn = document.createElement("button");
+    playBtn.type = "button";
+    playBtn.className = "pu-mirror-play";
+    playBtn.setAttribute("aria-label", "Play");
+    playBtn.innerHTML = ICON_PLAY_SVG;
+    playPauseNative.insertAdjacentElement("afterend", playBtn);
 
-    ui.title.addEventListener("click", (e) => {
+    const posEl = document.createElement("div");
+    posEl.className = "pu-mirror-pos";
+    posEl.textContent = "0:00";
+    posNative.insertAdjacentElement("afterend", posEl);
+
+    const durEl = document.createElement("div");
+    durEl.className = "pu-mirror-dur";
+    durEl.textContent = "0:00";
+    durNative.insertAdjacentElement("afterend", durEl);
+
+    const progBar = document.createElement("div");
+    progBar.className = "pu-mirror-bar";
+    progBar.setAttribute("role", "slider");
+    progBar.setAttribute("aria-label", "Change progress");
+    progBar.innerHTML = `<div class="pu-mb-track"><div class="pu-mb-fill"><div class="pu-mb-thumb"></div></div></div>`;
+    progWrap.appendChild(progBar);
+
+    const titleEl = leftRoot.querySelector(".pu-ml-title");
+    titleEl.addEventListener("click", (e) => {
       e.preventDefault();
       const albumUri = activeSession?.meta?.albumUri;
       const trackUri = activeSession?.meta?.uri;
@@ -1009,22 +870,16 @@
       }
     });
 
-    ui.toggleBtn.addEventListener("click", () => togglePlayPause());
-    ui.prevBtn.addEventListener("click", () => void stepContextTrack(-1));
-    ui.nextBtn.addEventListener("click", () => void stepContextTrack(1));
-    ui.matchPrev.addEventListener("click", () => switchCandidate(-1));
-    ui.matchNext.addEventListener("click", () => switchCandidate(1));
-    ui.stopBtn.addEventListener("click", () => stopPlayback());
-    ui.openBtn.addEventListener("click", () => {
-      const cand = activeSession?.candidates?.[activeSession.candIndex];
-      if (cand?.videoId) {
-        window.open(`https://www.youtube.com/watch?v=${cand.videoId}`, "_blank", "noopener,noreferrer");
-      }
+    playBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      togglePlayPause();
     });
 
+    const progFill = progBar.querySelector(".pu-mb-fill");
     const seekFromPointer = (clientX) => {
       if (!ytDuration) return;
-      const rect = ui.progBar.getBoundingClientRect();
+      const rect = progBar.getBoundingClientRect();
       if (!rect.width) return;
       const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
       const targetSec = ratio * ytDuration;
@@ -1033,7 +888,7 @@
       postYtCommand("seekTo", [targetSec, true]);
     };
 
-    ui.progBar.addEventListener("pointerdown", (e) => {
+    progBar.addEventListener("pointerdown", (e) => {
       isSeeking = true;
       seekFromPointer(e.clientX);
       const onMove = (ev) => seekFromPointer(ev.clientX);
@@ -1046,8 +901,18 @@
       window.addEventListener("pointerup", onUp);
     });
 
-    barUi = ui;
-    return barUi;
+    barMirrors = {
+      leftRoot,
+      cover: leftRoot.querySelector(".pu-ml-cover"),
+      title: titleEl,
+      artist: leftRoot.querySelector(".pu-ml-artist"),
+      playBtn,
+      posEl,
+      durEl,
+      progBar,
+      progFill,
+    };
+    return barMirrors;
   }
 
   function ensureYtHost() {
@@ -1059,26 +924,17 @@
   }
 
   function updateProgressUi() {
-    if (!barUi) return;
-    barUi.curTime.textContent = formatSeconds(ytCurrentTime);
-    barUi.totTime.textContent = formatSeconds(ytDuration);
+    if (!barMirrors) return;
+    barMirrors.posEl.textContent = formatSeconds(ytCurrentTime);
+    barMirrors.durEl.textContent = formatSeconds(ytDuration);
     const pct = ytDuration > 0 ? Math.min(100, Math.max(0, (ytCurrentTime / ytDuration) * 100)) : 0;
-    barUi.progFill.style.width = `${pct.toFixed(2)}%`;
+    barMirrors.progFill.style.width = `${pct.toFixed(2)}%`;
   }
 
-  function updateBarControls() {
-    if (!barUi) return;
-    barUi.toggleBtn.innerHTML = ytPlaying ? ICON_PAUSE : ICON_PLAY;
-    barUi.toggleBtn.setAttribute("aria-label", ytPlaying ? "Pause" : "Play");
-    if (!activeSession) return;
-    const total = activeSession.candidates.length;
-    const idx = activeSession.candIndex;
-    barUi.matchLabel.textContent = `${idx + 1}/${total}`;
-    barUi.matchPrev.disabled = idx <= 0;
-    barUi.matchNext.disabled = idx >= total - 1;
-    const hasCtx = Boolean(activeSession.contextUri && typeof activeSession.index === "number");
-    barUi.prevBtn.disabled = !hasCtx || activeSession.index <= 0;
-    barUi.nextBtn.disabled = !hasCtx;
+  function updatePlayButtonUi() {
+    if (!barMirrors) return;
+    barMirrors.playBtn.innerHTML = ytPlaying ? ICON_PAUSE_SVG : ICON_PLAY_SVG;
+    barMirrors.playBtn.setAttribute("aria-label", ytPlaying ? "Pause" : "Play");
   }
 
   function stopPlayback() {
@@ -1111,21 +967,21 @@
     if (!ytFrame || !activeSession) return;
     if (ytPlaying) {
       ytPlaying = false;
-      updateBarControls();
+      updatePlayButtonUi();
       refreshRowActiveStates();
       postYtCommand("pauseVideo");
     } else {
       pauseNativeSpotify();
       lastYtStartAt = Date.now();
       ytPlaying = true;
-      updateBarControls();
+      updatePlayButtonUi();
       refreshRowActiveStates();
       postYtCommand("playVideo");
     }
   }
 
   function loadYouTubeCandidate(cand) {
-    const ui = ensurePlaybarMount();
+    const mirrors = ensurePlaybarMirrors();
     const host = ensureYtHost();
     clearTimeout(readyRetryTimer);
     clearTimeout(errorFallbackTimer);
@@ -1142,9 +998,9 @@
     lastVolume = -1;
     lastMuted = null;
 
-    if (ui) {
+    if (mirrors) {
       updateProgressUi();
-      updateBarControls();
+      updatePlayButtonUi();
     }
 
     const id = ++msgSeq;
@@ -1213,7 +1069,8 @@
         clearTimeout(errorFallbackTimer);
         errorFallbackTimer = setTimeout(() => switchCandidate(1), 250);
       } else {
-        notify("Could not play track in background.", true);
+        notify("Could not play unavailable track.", true);
+        stopPlayback();
       }
       return;
     }
@@ -1221,7 +1078,7 @@
     const applyPlayerState = (st) => {
       ytPlaying = st === 1 || st === 3;
       if (st === 1) pauseNativeSpotify();
-      updateBarControls();
+      updatePlayButtonUi();
       refreshRowActiveStates();
       if (st === 0 && activeSession) {
         void stepContextTrack(1, true);
@@ -1321,7 +1178,8 @@
     if (!activeSession?.contextUri || typeof activeSession.index !== "number") {
       if (fromAutoEnd) {
         ytPlaying = false;
-        updateBarControls();
+        updatePlayButtonUi();
+        refreshRowActiveStates();
       }
       return;
     }
@@ -1340,7 +1198,8 @@
     if (nextPos < 0 || nextPos >= ctx.items.length) {
       if (fromAutoEnd) {
         ytPlaying = false;
-        updateBarControls();
+        updatePlayButtonUi();
+        refreshRowActiveStates();
       }
       return;
     }
@@ -1382,10 +1241,7 @@
   }
 
   async function playTrackUri(uri, opts = {}) {
-    if (!isTrackUri(uri)) {
-      notify("Not a valid Spotify track.", true);
-      return;
-    }
+    if (!isTrackUri(uri)) return;
 
     if (activeSession?.meta?.uri === uri && ytFrame && opts.allowToggle) {
       togglePlayPause();
@@ -1408,24 +1264,21 @@
       } catch {}
     }
 
-    // Stage 2: Resolve match & play silently through Spotify's native bottom Playbar
+    // Stage 2: Resolve best official match & play silently through Spotify's native Playbar
     const candidates = await findYouTubeCandidates(meta);
     if (!candidates.length) {
-      notify(`No playable match found for "${meta.name}".`, true);
+      notify(`Could not find playable source for "${meta.name}".`, true);
       return;
     }
 
     pauseNativeSpotify();
 
-    const ui = ensurePlaybarMount();
-    if (!ui) {
-      notify("Spotify Playbar not ready.", true);
-      return;
-    }
+    const mirrors = ensurePlaybarMirrors();
+    if (!mirrors) return;
 
-    ui.cover.src = meta.cover || "";
-    ui.title.textContent = meta.name || "Unknown Track";
-    ui.artist.textContent = meta.artists?.join(", ") || "Unknown Artist";
+    mirrors.cover.src = meta.cover || "";
+    mirrors.title.textContent = meta.name || "Unknown Track";
+    mirrors.artist.textContent = meta.artists?.join(", ") || "Unknown Artist";
     document.body.classList.add("pu-active-bar");
 
     activeSession = {
@@ -1454,20 +1307,13 @@
   function attachDomListeners() {
     injectStyles();
 
+    // Capture-phase clicks on:
+    // 1. Any unavailable row's Play button
+    // 2. Main green Play button on a single-track / all-unavailable album page
+    // 3. Native Previous/Next Playbar buttons when an unavailable track is playing
     document.addEventListener(
       "click",
       (e) => {
-        const badge = e.target?.closest?.(".pu-row-badge");
-        if (badge) {
-          const row = badge.closest('[role="row"][data-pu-unplayable="true"]');
-          if (row) {
-            e.preventDefault();
-            e.stopPropagation();
-            playTrackFromRow(row);
-          }
-          return;
-        }
-
         const playBtn = e.target?.closest?.(
           '[data-pu-unplayable="true"] .main-trackList-rowImagePlayButton, [data-pu-unplayable="true"] .main-trackList-rowSectionIndex button'
         );
@@ -1478,11 +1324,45 @@
             e.stopPropagation();
             playTrackFromRow(row);
           }
+          return;
+        }
+
+        // Album / Playlist main green Play button when all visible tracks are unplayable (e.g. single release)
+        const actionPlay = e.target?.closest?.('main [data-testid="action-bar-row"] .main-playButton-PlayButton button');
+        if (actionPlay) {
+          const allRows = Array.from(
+            document.querySelectorAll('main [role="row"][aria-rowindex]:not(.main-trackList-trackListHeaderRow)')
+          );
+          if (allRows.length > 0 && allRows.every((r) => r.dataset.puUnplayable === "true")) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (activeSession?.meta?.uri === allRows[0].dataset.puUri) {
+              togglePlayPause();
+            } else {
+              playTrackFromRow(allRows[0]);
+            }
+            return;
+          }
+        }
+
+        if (activeSession) {
+          if (e.target?.closest?.('[data-testid="control-button-skip-back"]')) {
+            e.preventDefault();
+            e.stopPropagation();
+            void stepContextTrack(-1);
+            return;
+          }
+          if (e.target?.closest?.('[data-testid="control-button-skip-forward"]')) {
+            e.preventDefault();
+            e.stopPropagation();
+            void stepContextTrack(1);
+          }
         }
       },
       true
     );
 
+    // Double-click any unavailable row just like a normal Spotify track
     document.addEventListener(
       "dblclick",
       (e) => {
@@ -1547,12 +1427,13 @@
 
   function attachPlayerAndRouteSync() {
     if (!playerSyncAttached && Spicetify?.Player?.addEventListener) {
-      Spicetify.Player.addEventListener("onplaypause", () => {
-        const isPaused = Spicetify.Player.data?.isPaused;
-        if (isPaused === false && activeSession && Date.now() - lastYtStartAt > 800) {
+      const stopIfNativePlaying = () => {
+        if (activeSession && Spicetify.Player.data?.isPaused === false) {
           stopPlayback();
         }
-      });
+      };
+      Spicetify.Player.addEventListener("onplaypause", stopIfNativePlaying);
+      Spicetify.Player.addEventListener("songchange", stopIfNativePlaying);
       playerSyncAttached = true;
     }
 

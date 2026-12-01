@@ -1,11 +1,11 @@
 [
   {
     "name": "Play Unavailable",
-    "description": "Make greyed-out and unavailable Spotify tracks play seamlessly right through Spotify's native bottom Playbar.",
+    "description": "Play greyed-out and unavailable Spotify tracks seamlessly using Spotify's default bottom Playbar with zero extra clutter.",
     "preview": "preview.png",
     "main": "play-unavailable.js",
     "readme": "README.md",
-    "branch": "v1.1.0",
+    "branch": "v1.2.0",
     "authors": [
       {
         "name": "achrafguemati",
