@@ -6,7 +6,7 @@
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.8.6";
+  const VERSION = "1.8.7";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const STORAGE_LAST_SESSION = "pu:lastSession:v1";
   const TRACK_DEFS = ["getTrack", "queryTrack", "fetchTrack", "track"];
@@ -643,7 +643,10 @@
         const def = defs[name];
         if (!def) continue;
         try {
-          const res = await loader(def, { uri });
+          const res = await Promise.race([
+            loader(def, { uri }),
+            new Promise((resolve) => setTimeout(() => resolve(null), 1200)),
+          ]);
           const data = res?.data || res;
           const t = data?.trackUnion || data?.track || data?.trackV2 || data?.track_v2;
           if (!t) continue;
@@ -652,7 +655,10 @@
           let savedVal = typeof t.saved === "boolean" ? t.saved : cached.saved;
           if (typeof savedVal !== "boolean" && Spicetify?.Platform?.LibraryAPI?.contains) {
             try {
-              const resSaved = await Spicetify.Platform.LibraryAPI.contains(uri);
+              const resSaved = await Promise.race([
+                Spicetify.Platform.LibraryAPI.contains(uri),
+                new Promise((resolve) => setTimeout(() => resolve(null), 600)),
+              ]);
               if (Array.isArray(resSaved) && typeof resSaved[0] === "boolean") savedVal = resSaved[0];
               else if (typeof resSaved === "boolean") savedVal = resSaved;
             } catch {}
@@ -781,7 +787,7 @@
   async function searchPiped(baseUrl, query) {
     const data = await fetchJsonWithTimeout(
       `${baseUrl}/search?q=${encodeURIComponent(query)}&filter=videos`,
-      2500
+      4800
     );
     const items = Array.isArray(data?.items) ? data.items : [];
     return items
@@ -803,7 +809,7 @@
   async function searchInvidious(baseUrl, query) {
     const data = await fetchJsonWithTimeout(
       `${baseUrl}/api/v1/search?q=${encodeURIComponent(query)}&type=video`,
-      2500
+      4800
     );
     const items = Array.isArray(data) ? data : [];
     return items
@@ -2791,33 +2797,26 @@
 
     const cachedMeta = metadataCache.get(uri);
     const hasImmediateMeta = Boolean(cachedMeta?.name);
+    let meta = cachedMeta || null;
     if (hasImmediateMeta) {
       applyImmediatePlaybarSession(cachedMeta, contextUri, index);
-    }
-
-    const metaPromise = getTrackMetadata(uri);
-    let candPromise = hasImmediateMeta
-      ? findYouTubeCandidates(cachedMeta).catch(() => [])
-      : null;
-
-    const meta = await metaPromise;
-    if (reqId !== playRequestSeq) return;
-
-    if (!meta.name && !meta.artists?.length) {
-      notify("Track metadata unavailable on Spotify.", true);
-      stopPlayback();
-      return;
-    }
-
-    if (hasImmediateMeta && activeSession?.meta?.uri === uri) {
-      updateSessionMetaInUi(meta);
+      void getTrackMetadata(uri).then((fresh) => {
+        if (reqId === playRequestSeq && fresh && (fresh.name || fresh.artists?.length)) {
+          updateSessionMetaInUi(fresh);
+        }
+      });
     } else {
+      meta = await getTrackMetadata(uri);
+      if (reqId !== playRequestSeq) return;
+      if (!meta.name && !meta.artists?.length) {
+        notify("Track metadata unavailable on Spotify.", true);
+        stopPlayback();
+        return;
+      }
       applyImmediatePlaybarSession(meta, contextUri, index);
     }
 
-    if (!candPromise) {
-      candPromise = findYouTubeCandidates(meta).catch(() => []);
-    }
+    const candPromise = findYouTubeCandidates(meta).catch(() => []);
 
     const fastSpotifyAlt = Promise.race([
       findPlayableSpotifyMatch(meta).catch(() => null),
