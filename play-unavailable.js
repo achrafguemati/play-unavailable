@@ -6,7 +6,7 @@
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.8.7";
+  const VERSION = "1.8.8";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const STORAGE_LAST_SESSION = "pu:lastSession:v1";
   const TRACK_DEFS = ["getTrack", "queryTrack", "fetchTrack", "track"];
@@ -104,6 +104,7 @@
   let audioEl = null;
   let audioLoadSeq = 0;
   let currentLoudnessDb = null;
+  let directAudioCooldownUntil = 0;
   let adShieldMuted = false;
   let adShieldTimer = null;
   let ytHost = null;
@@ -923,26 +924,36 @@
     if (ytCandidateCache.has(meta.uri)) {
       return ytCandidateCache.get(meta.uri);
     }
+    const idbCached = await idbGetValue(`cand:${meta.uri}`).catch(() => null);
+    if (idbCached?.items?.length && Date.now() - (idbCached.at || 0) < 7 * 24 * 60 * 60 * 1000) {
+      ytCandidateCache.set(meta.uri, idbCached.items);
+      return idbCached.items;
+    }
+
     const cleanTitle = cleanTitleForQuery(meta.name);
     const artistsText = (meta.artists || []).slice(0, 2).join(" ");
-    const query = [artistsText, cleanTitle].filter(Boolean).join(" ").replace(/\s+/g, " ").trim();
-    if (!query) return [];
+    const rawQuery = [artistsText, cleanTitle].filter(Boolean).join(" ").replace(/\s+/g, " ").trim();
+    const asciiQuery = rawQuery.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+    if (!rawQuery) return [];
 
-    const providers = [
-      ...INVIDIOUS_INSTANCES.map((u) => () => searchInvidious(u, query)),
-      ...PIPED_INSTANCES.map((u) => () => searchPiped(u, query)),
-    ];
-
-    const byId = new Map();
-    try {
-      const winner = await Promise.any(
+    const runSearch = async (qStr) => {
+      const providers = [
+        ...PIPED_INSTANCES.map((u) => () => searchPiped(u, qStr)),
+        ...INVIDIOUS_INSTANCES.map((u) => () => searchInvidious(u, qStr)),
+      ];
+      return await Promise.any(
         providers.map(async (fn) => {
           const list = await fn();
           if (!list || !list.length) throw new Error("Empty search result");
           return list;
         })
       );
-      for (const item of winner) {
+    };
+
+    const byId = new Map();
+    try {
+      const winner = await runSearch(rawQuery).catch(() => runSearch(asciiQuery));
+      for (const item of winner || []) {
         if (!byId.has(item.videoId)) byId.set(item.videoId, item);
       }
     } catch {}
@@ -956,7 +967,10 @@
     const titleMatchedOnly = scored.filter((c) => c._titleMatched !== false);
     const ranked = (titleMatchedOnly.length ? titleMatchedOnly : scored).slice(0, 6);
 
-    if (ranked.length) ytCandidateCache.set(meta.uri, ranked);
+    if (ranked.length) {
+      ytCandidateCache.set(meta.uri, ranked);
+      idbSetValue(`cand:${meta.uri}`, { items: ranked, at: Date.now() });
+    }
     return ranked;
   }
 
@@ -1822,14 +1836,33 @@
     return _puDbPromise;
   }
 
-  function idbWriteLastSession(payload) {
+  function idbSetValue(key, value) {
     void getSessionDb().then((db) => {
       if (!db) return;
       try {
         const tx = db.transaction("state", "readwrite");
-        tx.objectStore("state").put(payload, STORAGE_LAST_SESSION);
+        tx.objectStore("state").put(value, key);
       } catch {}
     });
+  }
+
+  async function idbGetValue(key) {
+    const db = await getSessionDb();
+    if (!db) return null;
+    return await new Promise((resolve) => {
+      try {
+        const tx = db.transaction("state", "readonly");
+        const req = tx.objectStore("state").get(key);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  }
+
+  function idbWriteLastSession(payload) {
+    idbSetValue(STORAGE_LAST_SESSION, payload);
   }
 
   function idbClearLastSession() {
@@ -1843,18 +1876,7 @@
   }
 
   async function idbReadLastSession() {
-    const db = await getSessionDb();
-    if (!db) return null;
-    return await new Promise((resolve) => {
-      try {
-        const tx = db.transaction("state", "readonly");
-        const req = tx.objectStore("state").get(STORAGE_LAST_SESSION);
-        req.onsuccess = () => resolve(req.result || null);
-        req.onerror = () => resolve(null);
-      } catch {
-        resolve(null);
-      }
-    });
+    return await idbGetValue(STORAGE_LAST_SESSION);
   }
 
   function persistLastSession(force = false) {
@@ -2076,13 +2098,14 @@
   }
 
   async function resolveDirectAudioStream(videoId) {
+    if (Date.now() < directAudioCooldownUntil) return null;
     const cached = directAudioCache.get(videoId);
     if (cached && Date.now() - cached.fetchedAt < 20 * 60 * 1000) {
       return cached;
     }
 
     const tryInstance = async (baseUrl) => {
-      const data = await fetchJsonWithTimeout(`${baseUrl}/api/v1/videos/${encodeURIComponent(videoId)}`, 4000);
+      const data = await fetchJsonWithTimeout(`${baseUrl}/api/v1/videos/${encodeURIComponent(videoId)}`, 2200);
       const fmts = Array.isArray(data?.adaptiveFormats) ? data.adaptiveFormats : [];
       const webmAudios = fmts
         .filter((f) => f?.url && String(f.type || "").toLowerCase().includes("audio/webm"))
@@ -2176,6 +2199,7 @@
 
     a.addEventListener("error", () => {
       if (playbackMode !== "audio" || !activeSession) return;
+      directAudioCooldownUntil = Date.now() + 3 * 60 * 1000;
       const cand = activeSession.candidates?.[activeSession.candIndex];
       if (cand) {
         loadNoCookieIframe(cand, Math.floor(ytCurrentTime || pendingStartSec || 0));
