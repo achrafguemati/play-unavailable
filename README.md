@@ -1,16 +1,13 @@
 # Play Unavailable
 
-A Spicetify extension that makes greyed-out and unavailable Spotify tracks look and play just like normal Spotify songs — with no floating popups, no extra badges, and no extra player controls.
+A Spicetify extension that makes greyed-out and unavailable Spotify tracks look and play just like normal Spotify songs — with subtle availability badges, Queue Next-Up syncing, and default bottom Playbar controls.
 
 ## Features
 
-- **100% Default Spotify Look**: Un-greys unavailable tracks in playlists, albums, and Liked Songs, swaps the lock icon for Spotify's normal play triangle, and drives Spotify's native bottom Playbar (cover art, title/artist, Play/Pause, Previous/Next, progress scrubbing, Spacebar shortcut, and native Volume/Mute slider).
-- **Normal Interaction**:
-  - Click the track row's ▶ button or double-click any greyed-out song.
-  - Click the main green Play button on unavailable album/single pages.
-  - Or right-click → **Play Unavailable Track**.
-- **Seamless Playlist Continuation**: Automatically advances into the next track in your playlist or album (playing natively on Spotify when available, or seamlessly via the fallback source if consecutive tracks are unavailable).
-- **Zero-Interference Default Mode**: Playing normal Spotify tracks works 100% untouched.
+- **Clear Availability Indicator**: Marks unavailable tracks across playlists, albums, Liked Songs, Queue, and the bottom Playbar with a subtle green play-circle badge (`Unavailable on Spotify • Playable via Play Unavailable`).
+- **Queue "Next from" Sync**: Automatically shows upcoming unavailable songs in the right-hand Queue panel (**Now playing** and **Next from**), and lets you click them straight from the Queue.
+- **100% Default Bottom Playbar**: Normal Spotify tracks play untouched; unavailable tracks drive Spotify's default Playbar layout (clickable cover art & artist links, Save to Liked Songs toggle, Play/Pause, Previous/Next, progress scrubbing, Repeat One/Context, Volume/Mute, and Spacebar).
+- **Full Long-Playlist & Liked Songs Support**: Scans virtualized rows smoothly down to the bottom of large playlists and paginates all Liked Songs & albums.
 
 ## Installation via Spicetify Marketplace
 
