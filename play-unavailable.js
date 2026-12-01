@@ -6,7 +6,7 @@
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.8.8";
+  const VERSION = "1.8.9";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const STORAGE_LAST_SESSION = "pu:lastSession:v1";
   const TRACK_DEFS = ["getTrack", "queryTrack", "fetchTrack", "track"];
@@ -18,7 +18,6 @@
   ];
   const INVIDIOUS_INSTANCES = [
     "https://yt.chocolatemoo53.com",
-    "https://inv.nadeko.net",
   ];
 
   const POSITIVE_MARKERS = [
@@ -788,7 +787,7 @@
   async function searchPiped(baseUrl, query) {
     const data = await fetchJsonWithTimeout(
       `${baseUrl}/search?q=${encodeURIComponent(query)}&filter=videos`,
-      4800
+      3600
     );
     const items = Array.isArray(data?.items) ? data.items : [];
     return items
@@ -810,7 +809,7 @@
   async function searchInvidious(baseUrl, query) {
     const data = await fetchJsonWithTimeout(
       `${baseUrl}/api/v1/search?q=${encodeURIComponent(query)}&type=video`,
-      4800
+      3600
     );
     const items = Array.isArray(data) ? data : [];
     return items
@@ -952,7 +951,9 @@
 
     const byId = new Map();
     try {
-      const winner = await runSearch(rawQuery).catch(() => runSearch(asciiQuery));
+      const winner = await (asciiQuery !== rawQuery
+        ? Promise.any([runSearch(rawQuery), runSearch(asciiQuery)])
+        : runSearch(rawQuery));
       for (const item of winner || []) {
         if (!byId.has(item.videoId)) byId.set(item.videoId, item);
       }
@@ -2056,10 +2057,11 @@
         const curCand = activeSession.candidates?.[activeSession.candIndex];
         const idleSinceLoad = now - loadStartedAt;
         const idleSinceAdvance = now - Math.max(loadStartedAt, lastProgressAdvanceAt);
-        if (idleSinceAdvance > 8000 && !isSeeking && curCand) {
-          loadNoCookieIframe(curCand, Math.floor(ytCurrentTime || pendingStartSec || 0));
-        } else if (!ytReady && idleSinceLoad > 8000 && curCand) {
-          loadNoCookieIframe(curCand, Math.floor(ytCurrentTime || pendingStartSec || 0));
+        if ((!ytReady && idleSinceLoad > 3200) || (idleSinceAdvance > 4500 && !isSeeking)) {
+          if (curCand) {
+            directAudioCooldownUntil = Date.now() + 5 * 60 * 1000;
+            loadNoCookieIframe(curCand, Math.floor(ytCurrentTime || pendingStartSec || 0));
+          }
         }
         return;
       }
@@ -2105,7 +2107,7 @@
     }
 
     const tryInstance = async (baseUrl) => {
-      const data = await fetchJsonWithTimeout(`${baseUrl}/api/v1/videos/${encodeURIComponent(videoId)}`, 2200);
+      const data = await fetchJsonWithTimeout(`${baseUrl}/api/v1/videos/${encodeURIComponent(videoId)}`, 1800);
       const fmts = Array.isArray(data?.adaptiveFormats) ? data.adaptiveFormats : [];
       const webmAudios = fmts
         .filter((f) => f?.url && String(f.type || "").toLowerCase().includes("audio/webm"))
@@ -2241,11 +2243,10 @@
     const id = ++msgSeq;
     const ifr = document.createElement("iframe");
     ifr.allow = "autoplay; encrypted-media";
-    ifr.referrerPolicy = "strict-origin-when-cross-origin";
     const startParam = startAt > 0 ? `&start=${startAt}` : "";
     ifr.src =
       `https://www.youtube-nocookie.com/embed/${encodeURIComponent(cand.videoId)}` +
-      `?autoplay=${ytPlaying ? "1" : "0"}&enablejsapi=1&playsinline=1&rel=0&vq=hd720&iv_load_policy=3&fs=0&disablekb=1&modestbranding=1${startParam}&origin=${encodeURIComponent(location.origin)}`;
+      `?autoplay=${ytPlaying ? "1" : "0"}&enablejsapi=1&playsinline=1&rel=0&vq=hd720${startParam}&origin=${encodeURIComponent(location.origin)}`;
 
     let listenAttempts = 0;
     const sendListen = () => {
