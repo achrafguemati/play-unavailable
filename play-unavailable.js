@@ -6,7 +6,7 @@
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.8.5";
+  const VERSION = "1.8.6";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const STORAGE_LAST_SESSION = "pu:lastSession:v1";
   const TRACK_DEFS = ["getTrack", "queryTrack", "fetchTrack", "track"];
@@ -1501,13 +1501,13 @@
     const v = Math.min(1, Math.max(0, Number(rawSpotifyFraction) || 0));
     if (v <= 0) return 0;
     const normFactor = !spotifyNormEnabled
-      ? 0.95
+      ? 0.92
       : spotifyNormLevel === 0
-      ? 0.58
+      ? 0.54
       : spotifyNormLevel === 2
-      ? 0.9
-      : 0.76;
-    return Math.max(1, Math.min(100, Math.round(Math.pow(v, 1.35) * 100 * normFactor)));
+      ? 0.88
+      : 0.72;
+    return Math.max(1, Math.min(100, Math.round(Math.pow(v, 1.55) * 100 * normFactor)));
   }
 
   function computeMatchedAudioGain(rawSpotifyFraction) {
@@ -2386,7 +2386,6 @@
       lastProgressAdvanceAt = Date.now();
       syncSpotifyVolumeToYt(true);
       postYtCommand("setPlaybackQuality", ["hd720"]);
-      postYtCommand("setPlaybackQualityRange", ["hd720", "hd1080"]);
       if (pendingStartSec > 0) {
         const jumpSec = pendingStartSec;
         pendingStartSec = 0;
