@@ -1,17 +1,15 @@
 // NAME: Play Unavailable
 // AUTHOR: achrafguemati
-// DESCRIPTION: Make greyed-out and unavailable Spotify tracks playable with Spotify duplicate lookup and an in-app YouTube mini-player.
+// DESCRIPTION: Make greyed-out and unavailable Spotify tracks play seamlessly right through Spotify's native bottom Playbar.
 
 (function PlayUnavailable() {
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.0.0";
+  const VERSION = "1.1.0";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const TRACK_DEFS = ["getTrack", "queryTrack", "fetchTrack", "track"];
   const SEARCH_DEFS = ["searchDesktop", "searchModalResults", "searchTracks"];
-  const STORAGE_VOL_KEY = "pu:volume";
-  const STORAGE_COMPACT_KEY = "pu:compact";
 
   const PIPED_INSTANCES = [
     "https://api.piped.private.coffee",
@@ -70,35 +68,37 @@
     "#shorts",
   ];
 
-  /** Track playability & row metadata cache keyed by Spotify track URI. */
+  const ICON_PLAY =
+    '<svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M3 1.713a.7.7 0 0 1 1.05-.607l10.89 6.288a.7.7 0 0 1 0 1.212L4.05 14.894A.7.7 0 0 1 3 14.288z"></path></svg>';
+  const ICON_PAUSE =
+    '<svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M2.7 1a.7.7 0 0 0-.7.7v12.6a.7.7 0 0 0 .7.7h2.6a.7.7 0 0 0 .7-.7V1.7a.7.7 0 0 0-.7-.7H2.7zm8 0a.7.7 0 0 0-.7.7v12.6a.7.7 0 0 0 .7.7h2.6a.7.7 0 0 0 .7-.7V1.7a.7.7 0 0 0-.7-.7h-2.6z"></path></svg>';
+  const ICON_PREV =
+    '<svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M3.3 1a.7.7 0 0 1 .7.7v5.15l9.95-5.744a.7.7 0 0 1 1.05.606v12.575a.7.7 0 0 1-1.05.607L4 9.149V14.3a.7.7 0 0 1-.7.7H1.7a.7.7 0 0 1-.7-.7V1.7a.7.7 0 0 1 .7-.7h1.6z"></path></svg>';
+  const ICON_NEXT =
+    '<svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M12.7 1a.7.7 0 0 0-.7.7v5.15L2.05 1.107A.7.7 0 0 0 1 1.712v12.575a.7.7 0 0 0 1.05.607L12 9.149V14.3a.7.7 0 0 0 .7.7h1.6a.7.7 0 0 0 .7-.7V1.7a.7.7 0 0 0-.7-.7h-1.6z"></path></svg>';
+
   const trackCache = new Map();
   const metadataCache = new Map();
 
   let contextMenuRegistered = false;
   let routeListenerAttached = false;
   let playerSyncAttached = false;
-  let miniUi = null;
+  let barUi = null;
+  let ytHost = null;
   let ytFrame = null;
   let ytReady = false;
   let ytPlaying = false;
   let ytCurrentTime = 0;
   let ytDuration = 0;
-  let ytVolume = loadSavedNumber(STORAGE_VOL_KEY, 85, 0, 100);
-  let ytMuted = false;
-  let compactMode = localStorage.getItem(STORAGE_COMPACT_KEY) === "1";
+  let lastVolume = -1;
+  let lastMuted = null;
+  let volumeSyncTimer = null;
   let lastYtStartAt = 0;
   let msgSeq = 1;
   let activeSession = null;
   let readyRetryTimer = null;
   let errorFallbackTimer = null;
-
-  function loadSavedNumber(key, fallback, min, max) {
-    try {
-      const raw = Number(localStorage.getItem(key));
-      if (Number.isFinite(raw)) return Math.min(max, Math.max(min, raw));
-    } catch {}
-    return fallback;
-  }
+  let isSeeking = false;
 
   function notify(msg, isError = false) {
     try {
@@ -148,7 +148,7 @@
         filter: none !important;
         opacity: 1 !important;
       }
-      [data-pu-unplayable="true"] .main-trackList-rowTitle,
+      [data-pu-unplayable="true"] .main-trackList-rowMainContentTitle,
       [data-pu-unplayable="true"] [class*="rowTitle"] {
         color: var(--spice-text, #ffffff) !important;
       }
@@ -207,207 +207,211 @@
         background: #3be477;
         transform: scale(1.03);
       }
-      .pu-mini {
+      .pu-yt-host {
         position: fixed;
-        right: 18px;
-        bottom: 96px;
-        width: 344px;
-        max-width: calc(100vw - 24px);
-        background: var(--spice-card, #181818);
-        color: var(--spice-text, #ffffff);
-        border: 1px solid rgba(255, 255, 255, 0.12);
-        border-radius: 14px;
-        box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
+        right: 0;
+        bottom: 0;
+        width: 320px;
+        height: 180px;
+        opacity: 1;
+        pointer-events: none;
+        z-index: -1;
         overflow: hidden;
-        z-index: 9999;
-        font-family: var(--font-family, CircularSp, system-ui, sans-serif);
-        user-select: none;
       }
-      .pu-mini.pu-hidden {
+      .pu-yt-host iframe {
+        width: 320px;
+        height: 180px;
+        border: 0;
+      }
+      body.pu-active-bar .main-nowPlayingBar-left > :not(.pu-nowplaying) {
+        display: none !important;
+      }
+      body.pu-active-bar .main-nowPlayingBar-center > :not(.pu-player-controls) {
+        display: none !important;
+      }
+      .pu-nowplaying,
+      .pu-player-controls {
         display: none;
       }
-      .pu-mini-header {
+      body.pu-active-bar .pu-nowplaying {
         display: flex;
         align-items: center;
-        gap: 10px;
-        padding: 10px 12px;
-        background: rgba(255, 255, 255, 0.03);
-        border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+        gap: 12px;
+        min-width: 0;
+        padding-left: 8px;
       }
-      .pu-mini-cover {
-        width: 40px;
-        height: 40px;
-        border-radius: 6px;
+      body.pu-active-bar .pu-player-controls {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        width: 100%;
+        gap: 6px;
+      }
+      .pu-np-cover {
+        width: 56px;
+        height: 56px;
+        border-radius: 4px;
         object-fit: cover;
         background: #282828;
         flex-shrink: 0;
       }
-      .pu-mini-meta {
+      .pu-np-info {
         min-width: 0;
-        flex: 1;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
       }
-      .pu-mini-title {
-        font-size: 13px;
-        font-weight: 700;
+      .pu-np-title {
+        font-size: 14px;
+        font-weight: 500;
+        color: var(--spice-text, #ffffff);
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
-        color: var(--spice-text, #ffffff);
+        cursor: pointer;
+        text-decoration: none;
       }
-      .pu-mini-artist {
-        font-size: 11px;
+      .pu-np-title:hover {
+        text-decoration: underline;
+      }
+      .pu-np-artist {
+        font-size: 12px;
         color: var(--spice-subtext, #b3b3b3);
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
-        margin-top: 2px;
       }
-      .pu-mini-header-actions {
-        display: flex;
+      .pu-np-extras {
+        display: inline-flex;
         align-items: center;
         gap: 4px;
-        flex-shrink: 0;
+        margin-left: 4px;
+        opacity: 0.75;
+        transition: opacity 120ms ease;
       }
-      .pu-icon-btn {
-        width: 28px;
-        height: 28px;
-        border-radius: 50%;
+      .pu-np-extras:hover {
+        opacity: 1;
+      }
+      .pu-np-chip {
         border: none;
         background: transparent;
         color: var(--spice-subtext, #b3b3b3);
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
+        font-size: 12px;
         cursor: pointer;
-        font-size: 14px;
+        padding: 2px 5px;
+        border-radius: 4px;
         line-height: 1;
-        transition: background 120ms ease, color 120ms ease;
       }
-      .pu-icon-btn:hover {
-        background: rgba(255, 255, 255, 0.1);
+      .pu-np-chip:hover:not(:disabled) {
         color: #ffffff;
+        background: rgba(255, 255, 255, 0.1);
       }
-      .pu-video-wrap {
-        position: relative;
-        width: 100%;
-        height: 186px;
-        background: #000000;
+      .pu-np-chip:disabled {
+        opacity: 0.35;
+        cursor: default;
       }
-      .pu-mini.pu-compact .pu-video-wrap {
-        position: fixed;
-        left: -9999px;
-        top: -9999px;
-        width: 320px;
-        height: 180px;
-        opacity: 0.01;
-        pointer-events: none;
-      }
-      .pu-video-wrap iframe {
-        width: 100%;
-        height: 100%;
-        border: 0;
-        display: block;
-      }
-      .pu-controls {
-        padding: 10px 12px 12px;
-        display: flex;
-        flex-direction: column;
-        gap: 8px;
-      }
-      .pu-progress-row {
-        display: flex;
-        align-items: center;
-        gap: 8px;
+      .pu-np-match {
         font-size: 11px;
         color: var(--spice-subtext, #b3b3b3);
         font-variant-numeric: tabular-nums;
       }
-      .pu-seek {
-        flex: 1;
-        height: 4px;
-        accent-color: #1ed760;
-        cursor: pointer;
-      }
-      .pu-transport-row {
+      .pu-pc-buttons {
         display: flex;
         align-items: center;
-        justify-content: space-between;
-        gap: 8px;
+        justify-content: center;
+        gap: 16px;
       }
-      .pu-transport-left {
-        display: flex;
-        align-items: center;
-        gap: 6px;
-      }
-      .pu-play-btn {
-        width: 34px;
-        height: 34px;
-        border-radius: 50%;
+      .pu-pc-icon {
+        width: 32px;
+        height: 32px;
         border: none;
-        background: #1ed760;
-        color: #000000;
-        font-size: 14px;
-        font-weight: 700;
+        background: transparent;
+        color: var(--spice-subtext, #b3b3b3);
         display: inline-flex;
         align-items: center;
         justify-content: center;
         cursor: pointer;
-        transition: transform 120ms ease, background 120ms ease;
+        border-radius: 50%;
+        transition: color 100ms ease, transform 100ms ease;
       }
-      .pu-play-btn:hover {
-        background: #3be477;
+      .pu-pc-icon:hover:not(:disabled) {
+        color: var(--spice-text, #ffffff);
+      }
+      .pu-pc-icon:disabled {
+        opacity: 0.35;
+        cursor: default;
+      }
+      .pu-pc-play {
+        width: 32px;
+        height: 32px;
+        border-radius: 50%;
+        border: none;
+        background: var(--spice-text, #ffffff);
+        color: #000000;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
+        transition: transform 80ms ease;
+      }
+      .pu-pc-play:hover {
         transform: scale(1.06);
       }
-      .pu-vol-wrap {
+      .pu-pc-progress-row {
         display: flex;
         align-items: center;
-        gap: 4px;
-      }
-      .pu-vol {
-        width: 68px;
-        height: 4px;
-        accent-color: #1ed760;
-        cursor: pointer;
-      }
-      .pu-subbar {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
         gap: 8px;
+        width: 100%;
+      }
+      .pu-pc-time {
+        min-width: 36px;
         font-size: 11px;
         color: var(--spice-subtext, #b3b3b3);
+        font-variant-numeric: tabular-nums;
+        text-align: center;
       }
-      .pu-source-pill {
-        display: inline-flex;
+      .pu-pc-bar {
+        position: relative;
+        flex: 1;
+        height: 12px;
+        display: flex;
         align-items: center;
-        gap: 4px;
-        padding: 2px 6px;
-        border-radius: 4px;
-        background: rgba(255, 255, 255, 0.08);
-        color: #1ed760;
-        font-weight: 600;
-        font-size: 10px;
-      }
-      .pu-match-nav {
-        display: inline-flex;
-        align-items: center;
-        gap: 4px;
-      }
-      .pu-tiny-btn {
-        padding: 2px 6px;
-        border-radius: 4px;
-        border: 1px solid rgba(255, 255, 255, 0.14);
-        background: transparent;
-        color: var(--spice-text, #ffffff);
-        font-size: 11px;
         cursor: pointer;
       }
-      .pu-tiny-btn:hover:not(:disabled) {
-        background: rgba(255, 255, 255, 0.12);
+      .pu-pc-track {
+        position: relative;
+        width: 100%;
+        height: 4px;
+        border-radius: 2px;
+        background: rgba(255, 255, 255, 0.3);
+        overflow: visible;
       }
-      .pu-tiny-btn:disabled {
-        opacity: 0.4;
-        cursor: default;
+      .pu-pc-fill {
+        position: relative;
+        height: 100%;
+        width: 0%;
+        border-radius: 2px;
+        background: var(--spice-text, #ffffff);
+      }
+      .pu-pc-bar:hover .pu-pc-fill {
+        background: #1ed760;
+      }
+      .pu-pc-thumb {
+        position: absolute;
+        right: -6px;
+        top: 50%;
+        transform: translateY(-50%);
+        width: 12px;
+        height: 12px;
+        border-radius: 50%;
+        background: #ffffff;
+        box-shadow: 0 2px 4px rgba(0, 0, 0, 0.5);
+        opacity: 0;
+        transition: opacity 100ms ease;
+      }
+      .pu-pc-bar:hover .pu-pc-thumb {
+        opacity: 1;
       }
     `;
   }
@@ -445,10 +449,6 @@
     return sources[0]?.url || "";
   }
 
-  /**
-   * Fetch rich metadata and playability for a Spotify track URI via GraphQL,
-   * falling back to cached playlist/DOM info when GraphQL fields are stripped.
-   */
   async function getTrackMetadata(uri) {
     const cached = metadataCache.get(uri) || {};
     const defs = Spicetify?.GraphQL?.Definitions;
@@ -469,6 +469,7 @@
             name: t.name || cached.name || "",
             artists: artists.length ? artists : cached.artists || [],
             album: t.albumOfTrack?.name || cached.album || "",
+            albumUri: t.albumOfTrack?.uri || cached.albumUri || "",
             durationMs: Number(t.duration?.totalMilliseconds) || cached.durationMs || 0,
             cover: extractCoverFromGraphQL(t) || cached.cover || "",
             playable: t.playability ? Boolean(t.playability.playable) : cached.playable,
@@ -489,6 +490,7 @@
       name: cached.name || "",
       artists: cached.artists || [],
       album: cached.album || "",
+      albumUri: cached.albumUri || "",
       durationMs: cached.durationMs || 0,
       cover: cached.cover || "",
       playable: cached.playable,
@@ -496,9 +498,6 @@
     };
   }
 
-  /**
-   * Check whether a playable alternative version of the same track exists on Spotify itself.
-   */
   async function findPlayableSpotifyMatch(meta) {
     if (!meta?.name) return null;
     const defs = Spicetify?.GraphQL?.Definitions;
@@ -543,7 +542,8 @@
           candTitle === targetTitle ||
           (targetTitle.length >= 4 && (candTitle.includes(targetTitle) || targetTitle.includes(candTitle)));
         const artistMatch =
-          !primaryArtist || candArtists.some((a) => a === primaryArtist || a.includes(primaryArtist) || primaryArtist.includes(a));
+          !primaryArtist ||
+          candArtists.some((a) => a === primaryArtist || a.includes(primaryArtist) || primaryArtist.includes(a));
         const durOk =
           !meta.durationMs || !candDur || Math.abs(candDur - meta.durationMs) <= 15000;
 
@@ -629,9 +629,9 @@
 
     let score = 0;
 
-    if (cand.duration <= 0) score -= 250; // live stream / upcoming
-    else if (cand.duration < 45) score -= 180; // YouTube short
-    else if (targetDurSec > 0 && targetDurSec < 480 && cand.duration > 900) score -= 140; // compilation
+    if (cand.duration <= 0) score -= 250;
+    else if (cand.duration < 45) score -= 180;
+    else if (targetDurSec > 0 && targetDurSec < 480 && cand.duration > 900) score -= 140;
 
     if (targetTitle) {
       if (normCandTitle === targetTitle) score += 80;
@@ -698,9 +698,6 @@
     return score;
   }
 
-  /**
-   * Resolve ranked YouTube candidates across CORS-friendly Piped & Invidious instances.
-   */
   async function findYouTubeCandidates(meta) {
     const cleanTitle = cleanTitleForQuery(meta.name);
     const artistsText = (meta.artists || []).slice(0, 2).join(" ");
@@ -732,9 +729,6 @@
       .slice(0, 6);
   }
 
-  /**
-   * Read React fiber props from a tracklist row to obtain exact track URI & playability.
-   */
   function readRowFiberInfo(row) {
     const targets = [row.firstElementChild, row].filter(Boolean);
     for (const el of targets) {
@@ -821,25 +815,20 @@
 
     if (playBtn) {
       const songTitle = metadataCache.get(uri)?.name || "unavailable track";
-      playBtn.setAttribute("title", `Play ${songTitle} via Play Unavailable`);
+      playBtn.setAttribute("title", `Play ${songTitle}`);
     }
 
-    // Add a subtle clickable Play pill in rowSectionEnd (before duration) so text titles never clip
     if (!row.querySelector(".pu-row-badge")) {
       const endSection = row.querySelector(".main-trackList-rowSectionEnd");
-      const titleFallback = row.querySelector(".main-trackList-rowMainContent");
-      const targetContainer = endSection || titleFallback;
+      const targetContainer = endSection || row.querySelector(".main-trackList-rowMainContent");
       if (targetContainer) {
         const badge = document.createElement("button");
         badge.type = "button";
         badge.className = "pu-row-badge";
         badge.title = "Play unavailable song";
         badge.textContent = "▶ Play";
-        if (endSection) {
-          endSection.insertBefore(badge, endSection.firstChild);
-        } else {
-          targetContainer.appendChild(badge);
-        }
+        if (endSection) endSection.insertBefore(badge, endSection.firstChild);
+        else targetContainer.appendChild(badge);
       }
     }
   }
@@ -899,7 +888,7 @@
     btn.type = "button";
     btn.className = "pu-trackpage-btn";
     btn.dataset.puUri = targetUri;
-    btn.textContent = "▶ Play Unavailable Track";
+    btn.textContent = "▶ Play";
     btn.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
@@ -918,171 +907,185 @@
     } catch {}
   }
 
-  function ensureMiniPlayer() {
-    if (miniUi) return miniUi;
-    const root = document.createElement("div");
-    root.className = `pu-mini pu-hidden${compactMode ? " pu-compact" : ""}`;
-    root.innerHTML = `
-      <div class="pu-mini-header">
-        <img class="pu-mini-cover" alt="" />
-        <div class="pu-mini-meta">
-          <div class="pu-mini-title">Loading…</div>
-          <div class="pu-mini-artist"></div>
-        </div>
-        <div class="pu-mini-header-actions">
-          <button type="button" class="pu-icon-btn pu-btn-open" title="Open on YouTube">↗</button>
-          <button type="button" class="pu-icon-btn pu-btn-compact" title="Toggle compact audio / video mode">▾</button>
-          <button type="button" class="pu-icon-btn pu-btn-close" title="Close player">✕</button>
-        </div>
+  function syncSpotifyVolumeToYt(force = false) {
+    if (!ytFrame || !activeSession) return;
+    let vol = 85;
+    let muted = false;
+    try {
+      const v = Spicetify?.Player?.getVolume?.();
+      if (typeof v === "number" && Number.isFinite(v)) vol = Math.round(v * 100);
+      muted = Boolean(Spicetify?.Player?.getMute?.());
+    } catch {}
+
+    if (force || muted !== lastMuted) {
+      lastMuted = muted;
+      postYtCommand(muted || vol === 0 ? "mute" : "unMute");
+    }
+    if (force || vol !== lastVolume) {
+      lastVolume = vol;
+      postYtCommand("setVolume", [vol]);
+    }
+  }
+
+  function ensurePlaybarMount() {
+    const bar = document.querySelector('[data-testid="now-playing-bar"]');
+    const leftSlot = bar?.querySelector(".main-nowPlayingBar-left");
+    const centerSlot = bar?.querySelector(".main-nowPlayingBar-center");
+    if (!leftSlot || !centerSlot) return null;
+
+    if (barUi && leftSlot.contains(barUi.npRoot) && centerSlot.contains(barUi.pcRoot)) {
+      return barUi;
+    }
+
+    barUi?.npRoot?.remove();
+    barUi?.pcRoot?.remove();
+
+    const npRoot = document.createElement("div");
+    npRoot.className = "pu-nowplaying";
+    npRoot.innerHTML = `
+      <img class="pu-np-cover" alt="" />
+      <div class="pu-np-info">
+        <a class="pu-np-title" href="#"></a>
+        <div class="pu-np-artist"></div>
       </div>
-      <div class="pu-video-wrap"></div>
-      <div class="pu-controls">
-        <div class="pu-progress-row">
-          <span class="pu-cur-time">0:00</span>
-          <input type="range" class="pu-seek" min="0" max="100" value="0" step="1" />
-          <span class="pu-tot-time">0:00</span>
-        </div>
-        <div class="pu-transport-row">
-          <div class="pu-transport-left">
-            <button type="button" class="pu-icon-btn pu-btn-prev" title="Previous track">⏮</button>
-            <button type="button" class="pu-play-btn pu-btn-toggle" title="Play / Pause">▶</button>
-            <button type="button" class="pu-icon-btn pu-btn-next" title="Next track">⏭</button>
-          </div>
-          <div class="pu-vol-wrap">
-            <button type="button" class="pu-icon-btn pu-btn-mute" title="Mute / Unmute">🔊</button>
-            <input type="range" class="pu-vol" min="0" max="100" value="${ytVolume}" step="1" />
-          </div>
-        </div>
-        <div class="pu-subbar">
-          <span class="pu-source-pill">YouTube</span>
-          <div class="pu-match-nav">
-            <button type="button" class="pu-tiny-btn pu-match-prev" title="Previous match">‹</button>
-            <span class="pu-match-label">1 / 1</span>
-            <button type="button" class="pu-tiny-btn pu-match-next" title="Next match">›</button>
-          </div>
-        </div>
+      <div class="pu-np-extras" title="Alternative playback controls">
+        <button type="button" class="pu-np-chip pu-match-prev" title="Previous match">‹</button>
+        <span class="pu-np-match">1/1</span>
+        <button type="button" class="pu-np-chip pu-match-next" title="Next match">›</button>
+        <button type="button" class="pu-np-chip pu-btn-open" title="Open on YouTube">↗</button>
+        <button type="button" class="pu-np-chip pu-btn-stop" title="Stop">✕</button>
       </div>
     `;
-    document.body.appendChild(root);
+    leftSlot.appendChild(npRoot);
 
-    const els = {
-      root,
-      cover: root.querySelector(".pu-mini-cover"),
-      title: root.querySelector(".pu-mini-title"),
-      artist: root.querySelector(".pu-mini-artist"),
-      videoWrap: root.querySelector(".pu-video-wrap"),
-      curTime: root.querySelector(".pu-cur-time"),
-      totTime: root.querySelector(".pu-tot-time"),
-      seek: root.querySelector(".pu-seek"),
-      toggleBtn: root.querySelector(".pu-btn-toggle"),
-      prevBtn: root.querySelector(".pu-btn-prev"),
-      nextBtn: root.querySelector(".pu-btn-next"),
-      muteBtn: root.querySelector(".pu-btn-mute"),
-      vol: root.querySelector(".pu-vol"),
-      compactBtn: root.querySelector(".pu-btn-compact"),
-      closeBtn: root.querySelector(".pu-btn-close"),
-      openBtn: root.querySelector(".pu-btn-open"),
-      matchPrev: root.querySelector(".pu-match-prev"),
-      matchNext: root.querySelector(".pu-match-next"),
-      matchLabel: root.querySelector(".pu-match-label"),
+    const pcRoot = document.createElement("div");
+    pcRoot.className = "pu-player-controls";
+    pcRoot.innerHTML = `
+      <div class="pu-pc-buttons">
+        <button type="button" class="pu-pc-icon pu-btn-prev" aria-label="Previous" title="Previous">${ICON_PREV}</button>
+        <button type="button" class="pu-pc-play pu-btn-toggle" aria-label="Play" title="Play / Pause">${ICON_PLAY}</button>
+        <button type="button" class="pu-pc-icon pu-btn-next" aria-label="Next" title="Next">${ICON_NEXT}</button>
+      </div>
+      <div class="pu-pc-progress-row">
+        <span class="pu-pc-time pu-cur-time">0:00</span>
+        <div class="pu-pc-bar" role="slider" aria-label="Change progress">
+          <div class="pu-pc-track">
+            <div class="pu-pc-fill"><div class="pu-pc-thumb"></div></div>
+          </div>
+        </div>
+        <span class="pu-pc-time pu-tot-time">0:00</span>
+      </div>
+    `;
+    centerSlot.appendChild(pcRoot);
+
+    const ui = {
+      npRoot,
+      pcRoot,
+      cover: npRoot.querySelector(".pu-np-cover"),
+      title: npRoot.querySelector(".pu-np-title"),
+      artist: npRoot.querySelector(".pu-np-artist"),
+      matchPrev: npRoot.querySelector(".pu-match-prev"),
+      matchNext: npRoot.querySelector(".pu-match-next"),
+      matchLabel: npRoot.querySelector(".pu-np-match"),
+      openBtn: npRoot.querySelector(".pu-btn-open"),
+      stopBtn: npRoot.querySelector(".pu-btn-stop"),
+      prevBtn: pcRoot.querySelector(".pu-btn-prev"),
+      toggleBtn: pcRoot.querySelector(".pu-btn-toggle"),
+      nextBtn: pcRoot.querySelector(".pu-btn-next"),
+      curTime: pcRoot.querySelector(".pu-cur-time"),
+      totTime: pcRoot.querySelector(".pu-tot-time"),
+      progBar: pcRoot.querySelector(".pu-pc-bar"),
+      progFill: pcRoot.querySelector(".pu-pc-fill"),
     };
 
-    els.compactBtn.textContent = compactMode ? "▴" : "▾";
-
-    els.toggleBtn.addEventListener("click", () => {
-      if (!ytFrame) return;
-      if (ytPlaying) {
-        postYtCommand("pauseVideo");
-      } else {
-        pauseNativeSpotify();
-        postYtCommand("playVideo");
+    ui.title.addEventListener("click", (e) => {
+      e.preventDefault();
+      const albumUri = activeSession?.meta?.albumUri;
+      const trackUri = activeSession?.meta?.uri;
+      if (albumUri?.startsWith("spotify:album:")) {
+        Spicetify?.Platform?.History?.push?.(`/album/${albumUri.split(":").pop()}`);
+      } else if (trackUri) {
+        Spicetify?.Platform?.History?.push?.(`/track/${trackUri.split(":").pop()}`);
       }
     });
 
-    els.seek.addEventListener("input", () => {
-      const targetSec = Number(els.seek.value) || 0;
-      ytCurrentTime = targetSec;
-      els.curTime.textContent = formatSeconds(targetSec);
-      postYtCommand("seekTo", [targetSec, true]);
-    });
-
-    els.vol.addEventListener("input", () => {
-      ytVolume = Math.min(100, Math.max(0, Number(els.vol.value) || 0));
-      ytMuted = ytVolume === 0;
-      try {
-        localStorage.setItem(STORAGE_VOL_KEY, String(ytVolume));
-      } catch {}
-      postYtCommand(ytMuted ? "mute" : "unMute");
-      postYtCommand("setVolume", [ytVolume]);
-      updateControlIcons();
-    });
-
-    els.muteBtn.addEventListener("click", () => {
-      ytMuted = !ytMuted;
-      postYtCommand(ytMuted ? "mute" : "unMute");
-      if (!ytMuted) postYtCommand("setVolume", [ytVolume]);
-      updateControlIcons();
-    });
-
-    els.compactBtn.addEventListener("click", () => {
-      compactMode = !compactMode;
-      try {
-        localStorage.setItem(STORAGE_COMPACT_KEY, compactMode ? "1" : "0");
-      } catch {}
-      els.root.classList.toggle("pu-compact", compactMode);
-      els.compactBtn.textContent = compactMode ? "▴" : "▾";
-    });
-
-    els.closeBtn.addEventListener("click", () => {
-      closeMiniPlayer();
-    });
-
-    els.openBtn.addEventListener("click", () => {
+    ui.toggleBtn.addEventListener("click", () => togglePlayPause());
+    ui.prevBtn.addEventListener("click", () => void stepContextTrack(-1));
+    ui.nextBtn.addEventListener("click", () => void stepContextTrack(1));
+    ui.matchPrev.addEventListener("click", () => switchCandidate(-1));
+    ui.matchNext.addEventListener("click", () => switchCandidate(1));
+    ui.stopBtn.addEventListener("click", () => stopPlayback());
+    ui.openBtn.addEventListener("click", () => {
       const cand = activeSession?.candidates?.[activeSession.candIndex];
       if (cand?.videoId) {
         window.open(`https://www.youtube.com/watch?v=${cand.videoId}`, "_blank", "noopener,noreferrer");
       }
     });
 
-    els.matchPrev.addEventListener("click", () => {
-      switchCandidate(-1);
-    });
-    els.matchNext.addEventListener("click", () => {
-      switchCandidate(1);
+    const seekFromPointer = (clientX) => {
+      if (!ytDuration) return;
+      const rect = ui.progBar.getBoundingClientRect();
+      if (!rect.width) return;
+      const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+      const targetSec = ratio * ytDuration;
+      ytCurrentTime = targetSec;
+      updateProgressUi();
+      postYtCommand("seekTo", [targetSec, true]);
+    };
+
+    ui.progBar.addEventListener("pointerdown", (e) => {
+      isSeeking = true;
+      seekFromPointer(e.clientX);
+      const onMove = (ev) => seekFromPointer(ev.clientX);
+      const onUp = () => {
+        isSeeking = false;
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+      };
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
     });
 
-    els.prevBtn.addEventListener("click", () => {
-      void stepContextTrack(-1);
-    });
-    els.nextBtn.addEventListener("click", () => {
-      void stepContextTrack(1);
-    });
-
-    miniUi = els;
-    return miniUi;
+    barUi = ui;
+    return barUi;
   }
 
-  function updateControlIcons() {
-    if (!miniUi) return;
-    miniUi.toggleBtn.textContent = ytPlaying ? "❚❚" : "▶";
-    miniUi.muteBtn.textContent = ytMuted || ytVolume === 0 ? "🔇" : "🔊";
+  function ensureYtHost() {
+    if (ytHost && document.body.contains(ytHost)) return ytHost;
+    ytHost = document.createElement("div");
+    ytHost.className = "pu-yt-host";
+    document.body.appendChild(ytHost);
+    return ytHost;
   }
 
-  function updateMatchUi() {
-    if (!miniUi || !activeSession) return;
+  function updateProgressUi() {
+    if (!barUi) return;
+    barUi.curTime.textContent = formatSeconds(ytCurrentTime);
+    barUi.totTime.textContent = formatSeconds(ytDuration);
+    const pct = ytDuration > 0 ? Math.min(100, Math.max(0, (ytCurrentTime / ytDuration) * 100)) : 0;
+    barUi.progFill.style.width = `${pct.toFixed(2)}%`;
+  }
+
+  function updateBarControls() {
+    if (!barUi) return;
+    barUi.toggleBtn.innerHTML = ytPlaying ? ICON_PAUSE : ICON_PLAY;
+    barUi.toggleBtn.setAttribute("aria-label", ytPlaying ? "Pause" : "Play");
+    if (!activeSession) return;
     const total = activeSession.candidates.length;
     const idx = activeSession.candIndex;
-    miniUi.matchLabel.textContent = `${idx + 1} / ${total}`;
-    miniUi.matchPrev.disabled = idx <= 0;
-    miniUi.matchNext.disabled = idx >= total - 1;
+    barUi.matchLabel.textContent = `${idx + 1}/${total}`;
+    barUi.matchPrev.disabled = idx <= 0;
+    barUi.matchNext.disabled = idx >= total - 1;
     const hasCtx = Boolean(activeSession.contextUri && typeof activeSession.index === "number");
-    miniUi.prevBtn.disabled = !hasCtx || activeSession.index <= 0;
-    miniUi.nextBtn.disabled = !hasCtx;
+    barUi.prevBtn.disabled = !hasCtx || activeSession.index <= 0;
+    barUi.nextBtn.disabled = !hasCtx;
   }
 
-  function closeMiniPlayer() {
+  function stopPlayback() {
     clearTimeout(readyRetryTimer);
     clearTimeout(errorFallbackTimer);
+    clearInterval(volumeSyncTimer);
+    volumeSyncTimer = null;
     if (ytFrame) {
       ytFrame.remove();
       ytFrame = null;
@@ -1092,9 +1095,7 @@
     ytCurrentTime = 0;
     ytDuration = 0;
     activeSession = null;
-    if (miniUi) {
-      miniUi.root.classList.add("pu-hidden");
-    }
+    document.body.classList.remove("pu-active-bar");
     refreshRowActiveStates();
   }
 
@@ -1106,8 +1107,26 @@
     } catch {}
   }
 
+  function togglePlayPause() {
+    if (!ytFrame || !activeSession) return;
+    if (ytPlaying) {
+      ytPlaying = false;
+      updateBarControls();
+      refreshRowActiveStates();
+      postYtCommand("pauseVideo");
+    } else {
+      pauseNativeSpotify();
+      lastYtStartAt = Date.now();
+      ytPlaying = true;
+      updateBarControls();
+      refreshRowActiveStates();
+      postYtCommand("playVideo");
+    }
+  }
+
   function loadYouTubeCandidate(cand) {
-    const ui = ensureMiniPlayer();
+    const ui = ensurePlaybarMount();
+    const host = ensureYtHost();
     clearTimeout(readyRetryTimer);
     clearTimeout(errorFallbackTimer);
     if (ytFrame) {
@@ -1120,17 +1139,17 @@
     ytCurrentTime = 0;
     ytDuration = Number(cand.duration) || Math.round((activeSession?.meta?.durationMs || 0) / 1000);
     lastYtStartAt = Date.now();
+    lastVolume = -1;
+    lastMuted = null;
 
-    ui.curTime.textContent = "0:00";
-    ui.totTime.textContent = formatSeconds(ytDuration);
-    ui.seek.max = String(Math.max(1, Math.floor(ytDuration || 100)));
-    ui.seek.value = "0";
-    updateControlIcons();
-    updateMatchUi();
+    if (ui) {
+      updateProgressUi();
+      updateBarControls();
+    }
 
     const id = ++msgSeq;
     const ifr = document.createElement("iframe");
-    ifr.allow = "autoplay; encrypted-media; picture-in-picture";
+    ifr.allow = "autoplay; encrypted-media";
     ifr.referrerPolicy = "strict-origin-when-cross-origin";
     ifr.src =
       `https://www.youtube.com/embed/${encodeURIComponent(cand.videoId)}` +
@@ -1152,8 +1171,11 @@
       }, 400);
     });
 
-    ui.videoWrap.appendChild(ifr);
+    host.appendChild(ifr);
     ytFrame = ifr;
+
+    clearInterval(volumeSyncTimer);
+    volumeSyncTimer = setInterval(() => syncSpotifyVolumeToYt(false), 250);
   }
 
   function switchCandidate(delta) {
@@ -1180,8 +1202,7 @@
     if (msg.event === "onReady") {
       ytReady = true;
       clearTimeout(readyRetryTimer);
-      postYtCommand(ytMuted ? "mute" : "unMute");
-      postYtCommand("setVolume", [ytVolume]);
+      syncSpotifyVolumeToYt(true);
       postYtCommand("playVideo");
       return;
     }
@@ -1192,23 +1213,16 @@
         clearTimeout(errorFallbackTimer);
         errorFallbackTimer = setTimeout(() => switchCandidate(1), 250);
       } else {
-        notify("YouTube video cannot be embedded — opening in browser.", true);
-        const cur = activeSession.candidates[activeSession.candIndex];
-        if (cur?.videoId) {
-          window.open(`https://www.youtube.com/watch?v=${cur.videoId}`, "_blank", "noopener,noreferrer");
-        }
+        notify("Could not play track in background.", true);
       }
       return;
     }
 
     const applyPlayerState = (st) => {
       ytPlaying = st === 1 || st === 3;
-      if (st === 1) {
-        pauseNativeSpotify();
-      }
-      updateControlIcons();
+      if (st === 1) pauseNativeSpotify();
+      updateBarControls();
       refreshRowActiveStates();
-
       if (st === 0 && activeSession) {
         void stepContextTrack(1, true);
       }
@@ -1228,10 +1242,7 @@
 
     if (typeof info.duration === "number" && info.duration > 0) {
       ytDuration = info.duration;
-      if (miniUi) {
-        miniUi.totTime.textContent = formatSeconds(ytDuration);
-        miniUi.seek.max = String(Math.max(1, Math.floor(ytDuration)));
-      }
+      if (!isSeeking) updateProgressUi();
     }
 
     if (typeof info.currentTime === "number") {
@@ -1240,16 +1251,10 @@
       if (advancing && !ytPlaying && Date.now() - lastYtStartAt < 5000) {
         applyPlayerState(1);
       }
-      if (miniUi) {
-        miniUi.curTime.textContent = formatSeconds(ytCurrentTime);
-        miniUi.seek.value = String(Math.floor(ytCurrentTime));
-      }
+      if (!isSeeking) updateProgressUi();
     }
   }
 
-  /**
-   * Retrieve ordered items for playlists, albums, or Liked Songs so Prev/Next & auto-advance work.
-   */
   async function getContextTracks(contextUri, approxIndex) {
     if (!contextUri) return null;
     try {
@@ -1314,8 +1319,10 @@
 
   async function stepContextTrack(delta, fromAutoEnd = false) {
     if (!activeSession?.contextUri || typeof activeSession.index !== "number") {
-      if (fromAutoEnd) ytPlaying = false;
-      updateControlIcons();
+      if (fromAutoEnd) {
+        ytPlaying = false;
+        updateBarControls();
+      }
       return;
     }
 
@@ -1333,7 +1340,7 @@
     if (nextPos < 0 || nextPos >= ctx.items.length) {
       if (fromAutoEnd) {
         ytPlaying = false;
-        updateControlIcons();
+        updateBarControls();
       }
       return;
     }
@@ -1341,7 +1348,6 @@
     const nextItem = ctx.items[nextPos];
     if (!isTrackUri(nextItem.uri)) return;
 
-    // Seed metadata cache for seamless transition
     metadataCache.set(nextItem.uri, {
       ...(metadataCache.get(nextItem.uri) || {}),
       uri: nextItem.uri,
@@ -1354,12 +1360,16 @@
 
     if (nextItem.isPlayable) {
       const ctxUri = activeSession.contextUri;
-      closeMiniPlayer();
+      stopPlayback();
       try {
         await Spicetify.Player.playUri(nextItem.uri, ctxUri);
       } catch {
         try {
-          await Spicetify.Platform.PlayerAPI.play({ uri: ctxUri }, {}, { skipTo: { uri: nextItem.uri, index: nextItem.index } });
+          await Spicetify.Platform.PlayerAPI.play(
+            { uri: ctxUri },
+            {},
+            { skipTo: { uri: nextItem.uri, index: nextItem.index } }
+          );
         } catch {}
       }
       return;
@@ -1371,44 +1381,34 @@
     });
   }
 
-  /**
-   * Main entry point: resolve & play any unavailable Spotify track URI.
-   */
   async function playTrackUri(uri, opts = {}) {
     if (!isTrackUri(uri)) {
       notify("Not a valid Spotify track.", true);
       return;
     }
 
-    // Toggle pause/resume if user clicks the currently active unavailable track badge
     if (activeSession?.meta?.uri === uri && ytFrame && opts.allowToggle) {
-      if (ytPlaying) postYtCommand("pauseVideo");
-      else {
-        pauseNativeSpotify();
-        postYtCommand("playVideo");
-      }
+      togglePlayPause();
       return;
     }
 
-    notify("Finding playable source…");
     const meta = await getTrackMetadata(uri);
     if (!meta.name && !meta.artists?.length) {
       notify("Track metadata unavailable on Spotify.", true);
       return;
     }
 
-    // Stage 1: Try playable duplicate release natively on Spotify first
+    // Stage 1: Native playable Spotify release if available
     const spotifyAlt = await findPlayableSpotifyMatch(meta);
     if (spotifyAlt?.uri) {
-      closeMiniPlayer();
-      notify(`Playing playable Spotify release: ${meta.name}`);
+      stopPlayback();
       try {
         await Spicetify.Player.playUri(spotifyAlt.uri);
         return;
       } catch {}
     }
 
-    // Stage 2: Resolve YouTube match and start in-app mini-player
+    // Stage 2: Resolve match & play silently through Spotify's native bottom Playbar
     const candidates = await findYouTubeCandidates(meta);
     if (!candidates.length) {
       notify(`No playable match found for "${meta.name}".`, true);
@@ -1417,11 +1417,16 @@
 
     pauseNativeSpotify();
 
-    const ui = ensureMiniPlayer();
+    const ui = ensurePlaybarMount();
+    if (!ui) {
+      notify("Spotify Playbar not ready.", true);
+      return;
+    }
+
     ui.cover.src = meta.cover || "";
     ui.title.textContent = meta.name || "Unknown Track";
     ui.artist.textContent = meta.artists?.join(", ") || "Unknown Artist";
-    ui.root.classList.remove("pu-hidden");
+    document.body.classList.add("pu-active-bar");
 
     activeSession = {
       meta,
@@ -1449,7 +1454,6 @@
   function attachDomListeners() {
     injectStyles();
 
-    // Capture-phase click handler for row play button and our Play pill badge
     document.addEventListener(
       "click",
       (e) => {
@@ -1479,16 +1483,27 @@
       true
     );
 
-    // Capture-phase double-click anywhere on an unavailable row (excluding links/buttons)
     document.addEventListener(
       "dblclick",
       (e) => {
         const row = e.target?.closest?.('[role="row"][data-pu-unplayable="true"]');
         if (!row) return;
-        if (e.target.closest("a, button, input, .pu-mini")) return;
+        if (e.target.closest("a, button, input")) return;
         e.preventDefault();
         e.stopPropagation();
         playTrackFromRow(row);
+      },
+      true
+    );
+
+    document.addEventListener(
+      "keydown",
+      (e) => {
+        if (!activeSession || e.code !== "Space") return;
+        if (e.target?.closest?.("input, textarea, select, [contenteditable='true']")) return;
+        e.preventDefault();
+        e.stopPropagation();
+        togglePlayPause();
       },
       true
     );
@@ -1534,8 +1549,8 @@
     if (!playerSyncAttached && Spicetify?.Player?.addEventListener) {
       Spicetify.Player.addEventListener("onplaypause", () => {
         const isPaused = Spicetify.Player.data?.isPaused;
-        if (isPaused === false && ytPlaying && Date.now() - lastYtStartAt > 800) {
-          postYtCommand("pauseVideo");
+        if (isPaused === false && activeSession && Date.now() - lastYtStartAt > 800) {
+          stopPlayback();
         }
       });
       playerSyncAttached = true;

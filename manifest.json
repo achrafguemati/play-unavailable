@@ -1,11 +1,11 @@
 [
   {
     "name": "Play Unavailable",
-    "description": "Make greyed-out and unavailable Spotify tracks playable in-app with smart Spotify re-matching, YouTube fallback mini-player, and playlist auto-advance.",
+    "description": "Make greyed-out and unavailable Spotify tracks play seamlessly right through Spotify's native bottom Playbar.",
     "preview": "preview.png",
     "main": "play-unavailable.js",
     "readme": "README.md",
-    "branch": "v1.0.0",
+    "branch": "v1.1.0",
     "authors": [
       {
         "name": "achrafguemati",
