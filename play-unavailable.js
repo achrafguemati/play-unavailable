@@ -6,7 +6,7 @@
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.2.0";
+  const VERSION = "1.3.0";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const TRACK_DEFS = ["getTrack", "queryTrack", "fetchTrack", "track"];
   const SEARCH_DEFS = ["searchDesktop", "searchModalResults", "searchTracks"];
@@ -75,6 +75,7 @@
 
   const trackCache = new Map();
   const metadataCache = new Map();
+  const contextTrackCache = new Map();
 
   let contextMenuRegistered = false;
   let routeListenerAttached = false;
@@ -90,6 +91,8 @@
   let lastMuted = null;
   let volumeSyncTimer = null;
   let lastYtStartAt = 0;
+  let lastManualActionAt = 0;
+  let lastNativeTrack = null;
   let msgSeq = 1;
   let activeSession = null;
   let readyRetryTimer = null;
@@ -136,28 +139,40 @@
 
   function getStyles() {
     return `
-      /* Un-grey unavailable rows smoothly to match normal default rows */
+      /* Un-grey unavailable rows smoothly across playlist, album, and Liked Songs */
       [data-pu-unplayable="true"] > div,
-      [data-pu-unplayable="true"] .main-trackList-trackListRow {
+      [data-pu-unplayable="true"] .main-trackList-trackListRow,
+      [data-pu-unplayable="true"] .main-trackList-rowMarker,
+      [data-pu-unplayable="true"] .main-trackList-rowSectionStart,
+      [data-pu-unplayable="true"] .main-trackList-rowSectionStart img,
+      [data-pu-unplayable="true"] .main-trackList-rowMainContent,
+      [data-pu-unplayable="true"] .main-trackList-rowSectionVariable,
+      [data-pu-unplayable="true"] .main-trackList-rowSectionVariable > *,
+      [data-pu-unplayable="true"] .main-trackList-duration {
         opacity: 1 !important;
-      }
-      [data-pu-unplayable="true"] img {
         filter: none !important;
-        opacity: 1 !important;
       }
-      [data-pu-unplayable="true"] .main-trackList-rowMainContentTitle,
-      [data-pu-unplayable="true"] [class*="rowTitle"] {
+      [data-pu-unplayable="true"] .main-trackList-rowMainContent > div:first-child,
+      [data-pu-unplayable="true"] .main-trackList-rowMainContent a[href^="/track/"],
+      [data-pu-unplayable="true"] .main-trackList-rowMainContentTitle {
         color: var(--spice-text, #ffffff) !important;
       }
-      [data-pu-active-row="true"] .main-trackList-rowMainContentTitle,
-      [data-pu-active-row="true"] [class*="rowTitle"] {
+      [data-pu-active-row="true"] .main-trackList-rowMainContent > div:first-child,
+      [data-pu-active-row="true"] .main-trackList-rowMainContent a[href^="/track/"],
+      [data-pu-active-row="true"] .main-trackList-rowMainContentTitle {
         color: var(--spice-button, #1ed760) !important;
       }
-      /* Replace unavailable padlock icon cleanly with Spotify's default play triangle */
+      /* Replace unavailable padlock icon cleanly with Spotify's default play triangle on hover */
       [data-pu-unplayable="true"] .main-trackList-rowImagePlayButton {
         pointer-events: auto !important;
         cursor: pointer !important;
         color: #ffffff !important;
+      }
+      [data-pu-unplayable="true"]:hover .main-trackList-rowImagePlayButton {
+        opacity: 1 !important;
+      }
+      [data-pu-unplayable="true"]:hover .main-trackList-number {
+        opacity: 0 !important;
       }
       [data-pu-unplayable="true"] .main-trackList-rowImagePlayButton svg {
         display: none !important;
@@ -670,7 +685,7 @@
 
   function extractDomTrackFallback(row) {
     const titleEl = row.querySelector(
-      '.main-trackList-rowMainContentTitle, [data-testid="internal-track-link"], [class*="rowTitle"], [class*="standalone-ellipsis"]'
+      '.main-trackList-rowMainContentTitle, .main-trackList-rowMainContent > div:first-child, [data-testid="internal-track-link"], [class*="rowTitle"], [class*="standalone-ellipsis"]'
     );
     const artistLinks = Array.from(row.querySelectorAll('a[href^="/artist/"]'))
       .map((a) => a.textContent?.trim())
@@ -1112,8 +1127,12 @@
     }
   }
 
-  async function getContextTracks(contextUri, approxIndex) {
+  async function getContextTracks(contextUri, approxIndex, forceRefresh = false) {
     if (!contextUri) return null;
+    if (!forceRefresh && contextTrackCache.has(contextUri)) {
+      const cached = contextTrackCache.get(contextUri);
+      if (cached?.items?.length) return cached;
+    }
     try {
       if (contextUri.startsWith("spotify:playlist:")) {
         const res = await Spicetify.Platform.PlaylistAPI.getContents(contextUri);
@@ -1126,12 +1145,14 @@
           durationMs: Number(it.duration?.milliseconds) || 0,
           cover: it.album?.images?.[0]?.url || "",
         }));
-        return { baseIndex: 0, items };
+        const out = { baseIndex: 0, items };
+        contextTrackCache.set(contextUri, out);
+        return out;
       }
 
       if (contextUri.startsWith("spotify:collection")) {
         const offset = Math.max(0, (approxIndex || 0) - 25);
-        const res = await Spicetify.Platform.LibraryAPI.getTracks({ offset, limit: 60 });
+        const res = await Spicetify.Platform.LibraryAPI.getTracks({ offset, limit: 80 });
         const items = (res?.items || []).map((it, idx) => ({
           uri: it.uri,
           index: offset + idx,
@@ -1141,7 +1162,11 @@
           durationMs: Number(it.duration?.milliseconds) || 0,
           cover: it.album?.images?.[0]?.url || "",
         }));
-        return { baseIndex: offset, items };
+        const out = { baseIndex: offset, items };
+        if (offset === 0 || !contextTrackCache.has(contextUri)) {
+          contextTrackCache.set(contextUri, out);
+        }
+        return out;
       }
 
       if (contextUri.startsWith("spotify:album:")) {
@@ -1167,11 +1192,50 @@
               cover,
             };
           });
-          return { baseIndex: 0, items };
+          const out = { baseIndex: 0, items };
+          contextTrackCache.set(contextUri, out);
+          return out;
         }
       }
     } catch {}
     return null;
+  }
+
+  function resolveCurrentPosition(items, uri, preferredIndex) {
+    if (!Array.isArray(items) || !uri) return -1;
+    if (typeof preferredIndex === "number") {
+      const exact = items.findIndex((it) => it.index === preferredIndex && it.uri === uri);
+      if (exact >= 0) return exact;
+    }
+    return items.findIndex((it) => it.uri === uri);
+  }
+
+  function preloadContext(contextUri) {
+    if (!contextUri) return;
+    if (
+      contextUri.startsWith("spotify:playlist:") ||
+      contextUri.startsWith("spotify:album:") ||
+      contextUri.startsWith("spotify:collection")
+    ) {
+      void getContextTracks(contextUri, 0, false);
+    }
+  }
+
+  async function playNativeInContext(trackUri, contextUri, index) {
+    stopPlayback();
+    try {
+      if (contextUri && typeof index === "number") {
+        await Spicetify.Platform.PlayerAPI.play(
+          { uri: contextUri },
+          {},
+          { skipTo: { uri: trackUri, index } }
+        );
+        return;
+      }
+    } catch {}
+    try {
+      await Spicetify.Player.playUri(trackUri);
+    } catch {}
   }
 
   async function stepContextTrack(delta, fromAutoEnd = false) {
@@ -1184,14 +1248,10 @@
       return;
     }
 
-    const ctx = await getContextTracks(activeSession.contextUri, activeSession.index);
+    const ctx = await getContextTracks(activeSession.contextUri, activeSession.index, false);
     if (!ctx?.items?.length) return;
 
-    const currentPos = ctx.items.findIndex(
-      (it) => it.index === activeSession.index && it.uri === activeSession.meta.uri
-    );
-    const fallbackPos = ctx.items.findIndex((it) => it.uri === activeSession.meta.uri);
-    const pos = currentPos >= 0 ? currentPos : fallbackPos;
+    const pos = resolveCurrentPosition(ctx.items, activeSession.meta.uri, activeSession.index);
     if (pos < 0) return;
 
     const nextPos = pos + delta;
@@ -1218,19 +1278,7 @@
     });
 
     if (nextItem.isPlayable) {
-      const ctxUri = activeSession.contextUri;
-      stopPlayback();
-      try {
-        await Spicetify.Player.playUri(nextItem.uri, ctxUri);
-      } catch {
-        try {
-          await Spicetify.Platform.PlayerAPI.play(
-            { uri: ctxUri },
-            {},
-            { skipTo: { uri: nextItem.uri, index: nextItem.index } }
-          );
-        } catch {}
-      }
+      await playNativeInContext(nextItem.uri, activeSession.contextUri, nextItem.index);
       return;
     }
 
@@ -1307,10 +1355,45 @@
   function attachDomListeners() {
     injectStyles();
 
-    // Capture-phase clicks on:
-    // 1. Any unavailable row's Play button
-    // 2. Main green Play button on a single-track / all-unavailable album page
-    // 3. Native Previous/Next Playbar buttons when an unavailable track is playing
+    const tryInterceptNativeSkip = (delta, e) => {
+      if (Spicetify?.Player?.data?.shuffle) return false;
+      if (delta < 0 && (Number(Spicetify?.Player?.getProgress?.()) || 0) > 5000) return false;
+      const d = Spicetify?.Player?.data;
+      const curUri = d?.item?.uri;
+      const ctxUri = d?.context?.uri;
+      if (!curUri || !ctxUri) return false;
+
+      const ctx = contextTrackCache.get(ctxUri);
+      if (!ctx?.items?.length) return false;
+
+      const prefIdx =
+        typeof d?.index?.itemIndex === "number"
+          ? d.index.itemIndex
+          : lastNativeTrack?.uri === curUri
+          ? lastNativeTrack.index
+          : null;
+      const pos = resolveCurrentPosition(ctx.items, curUri, prefIdx);
+      if (pos < 0) return false;
+
+      const target = ctx.items[pos + delta];
+      if (!target || target.isPlayable !== false || !isTrackUri(target.uri)) return false;
+
+      e.preventDefault();
+      e.stopPropagation();
+      metadataCache.set(target.uri, {
+        ...(metadataCache.get(target.uri) || {}),
+        uri: target.uri,
+        name: target.name,
+        artists: target.artists,
+        durationMs: target.durationMs,
+        cover: target.cover,
+        playable: false,
+      });
+      void playTrackUri(target.uri, { contextUri: ctxUri, index: target.index });
+      return true;
+    };
+
+    // Capture-phase clicks on unavailable rows, album/playlist Play, and Skip Back/Forward
     document.addEventListener(
       "click",
       (e) => {
@@ -1318,6 +1401,7 @@
           '[data-pu-unplayable="true"] .main-trackList-rowImagePlayButton, [data-pu-unplayable="true"] .main-trackList-rowSectionIndex button'
         );
         if (playBtn) {
+          lastManualActionAt = Date.now();
           const row = playBtn.closest('[role="row"][data-pu-unplayable="true"]');
           if (row) {
             e.preventDefault();
@@ -1327,9 +1411,27 @@
           return;
         }
 
-        // Album / Playlist main green Play button when all visible tracks are unplayable (e.g. single release)
+        const anyRow = e.target?.closest?.('main [role="row"][aria-rowindex]');
+        if (anyRow && e.target?.closest?.(".main-trackList-rowImagePlayButton")) {
+          lastManualActionAt = Date.now();
+          const fiber = readRowFiberInfo(anyRow);
+          if (fiber?.contextUri) preloadContext(fiber.contextUri);
+          if (fiber?.uri && typeof fiber.index === "number") {
+            lastNativeTrack = {
+              uri: fiber.uri,
+              contextUri: fiber.contextUri,
+              index: fiber.index,
+              duration: 0,
+              progress: 0,
+              at: Date.now(),
+            };
+          }
+        }
+
+        // Main green Play button when all visible tracks are unplayable
         const actionPlay = e.target?.closest?.('main [data-testid="action-bar-row"] .main-playButton-PlayButton button');
         if (actionPlay) {
+          lastManualActionAt = Date.now();
           const allRows = Array.from(
             document.querySelectorAll('main [role="row"][aria-rowindex]:not(.main-trackList-trackListHeaderRow)')
           );
@@ -1345,33 +1447,58 @@
           }
         }
 
-        if (activeSession) {
-          if (e.target?.closest?.('[data-testid="control-button-skip-back"]')) {
+        const skipBackBtn = e.target?.closest?.('[data-testid="control-button-skip-back"]');
+        if (skipBackBtn) {
+          lastManualActionAt = Date.now();
+          if (activeSession) {
             e.preventDefault();
             e.stopPropagation();
             void stepContextTrack(-1);
-            return;
+          } else {
+            tryInterceptNativeSkip(-1, e);
           }
-          if (e.target?.closest?.('[data-testid="control-button-skip-forward"]')) {
+          return;
+        }
+
+        const skipFwdBtn = e.target?.closest?.('[data-testid="control-button-skip-forward"]');
+        if (skipFwdBtn) {
+          lastManualActionAt = Date.now();
+          if (activeSession) {
             e.preventDefault();
             e.stopPropagation();
             void stepContextTrack(1);
+          } else {
+            tryInterceptNativeSkip(1, e);
           }
         }
       },
       true
     );
 
-    // Double-click any unavailable row just like a normal Spotify track
+    // Double-click any row (record user intent for playable rows, play unavailable rows directly)
     document.addEventListener(
       "dblclick",
       (e) => {
-        const row = e.target?.closest?.('[role="row"][data-pu-unplayable="true"]');
+        const row = e.target?.closest?.('main [role="row"][aria-rowindex]');
         if (!row) return;
-        if (e.target.closest("a, button, input")) return;
-        e.preventDefault();
-        e.stopPropagation();
-        playTrackFromRow(row);
+        lastManualActionAt = Date.now();
+        const fiber = readRowFiberInfo(row);
+        if (fiber?.contextUri) preloadContext(fiber.contextUri);
+        if (row.dataset.puUnplayable === "true") {
+          if (e.target.closest("a, button, input")) return;
+          e.preventDefault();
+          e.stopPropagation();
+          playTrackFromRow(row);
+        } else if (fiber?.uri && typeof fiber.index === "number") {
+          lastNativeTrack = {
+            uri: fiber.uri,
+            contextUri: fiber.contextUri,
+            index: fiber.index,
+            duration: 0,
+            progress: 0,
+            at: Date.now(),
+          };
+        }
       },
       true
     );
@@ -1427,22 +1554,117 @@
 
   function attachPlayerAndRouteSync() {
     if (!playerSyncAttached && Spicetify?.Player?.addEventListener) {
-      const stopIfNativePlaying = () => {
+      const snapshotNativeTrack = () => {
+        const d = Spicetify.Player.data;
+        const uri = d?.item?.uri;
+        const ctxUri = d?.context?.uri || null;
+        if (!uri || activeSession) return;
+        if (ctxUri) preloadContext(ctxUri);
+        const idx =
+          typeof d?.index?.itemIndex === "number"
+            ? d.index.itemIndex
+            : lastNativeTrack?.uri === uri && lastNativeTrack?.contextUri === ctxUri
+            ? lastNativeTrack.index
+            : null;
+        lastNativeTrack = {
+          uri,
+          contextUri: ctxUri,
+          index: idx,
+          duration: Number(d?.duration) || Number(Spicetify.Player?.getDuration?.()) || 0,
+          progress: Number(Spicetify.Player?.getProgress?.()) || Number(d?.positionAsOfTimestamp) || 0,
+          at: Date.now(),
+        };
+      };
+
+      const onNativePlayPause = () => {
         if (activeSession && Spicetify.Player.data?.isPaused === false) {
           stopPlayback();
+        } else {
+          snapshotNativeTrack();
         }
       };
-      Spicetify.Player.addEventListener("onplaypause", stopIfNativePlaying);
-      Spicetify.Player.addEventListener("songchange", stopIfNativePlaying);
+
+      const onNativeSongChange = async () => {
+        const d = Spicetify.Player.data;
+        const prev = lastNativeTrack;
+        if (activeSession && d?.isPaused === false) {
+          stopPlayback();
+          return;
+        }
+        const newUri = d?.item?.uri;
+        const ctxUri = d?.context?.uri || null;
+        if (ctxUri) preloadContext(ctxUri);
+
+        // If native Spotify auto-skipped unplayable track(s) at natural song end, catch and play them in order
+        if (
+          !activeSession &&
+          !d?.shuffle &&
+          prev?.uri &&
+          newUri &&
+          newUri !== prev.uri &&
+          ctxUri &&
+          ctxUri === prev.contextUri &&
+          Date.now() - lastManualActionAt > 1200 &&
+          prev.duration > 0 &&
+          prev.duration - prev.progress <= 6500
+        ) {
+          const ctx = await getContextTracks(ctxUri, prev.index || 0, false);
+          if (ctx?.items?.length) {
+            const prevPos = resolveCurrentPosition(ctx.items, prev.uri, prev.index);
+            const newPos = resolveCurrentPosition(ctx.items, newUri, null);
+            if (
+              prevPos >= 0 &&
+              newPos > prevPos + 1 &&
+              ctx.items.slice(prevPos + 1, newPos).every((t) => t.isPlayable === false)
+            ) {
+              const skipped = ctx.items[prevPos + 1];
+              if (skipped && isTrackUri(skipped.uri)) {
+                pauseNativeSpotify();
+                metadataCache.set(skipped.uri, {
+                  ...(metadataCache.get(skipped.uri) || {}),
+                  uri: skipped.uri,
+                  name: skipped.name,
+                  artists: skipped.artists,
+                  durationMs: skipped.durationMs,
+                  cover: skipped.cover,
+                  playable: false,
+                });
+                void playTrackUri(skipped.uri, { contextUri: ctxUri, index: skipped.index });
+                return;
+              }
+            }
+          }
+        }
+
+        snapshotNativeTrack();
+      };
+
+      Spicetify.Player.addEventListener("onplaypause", onNativePlayPause);
+      Spicetify.Player.addEventListener("songchange", () => void onNativeSongChange());
+      Spicetify.Player.addEventListener("onprogress", () => {
+        if (!activeSession && Spicetify.Player.data?.isPaused === false) {
+          snapshotNativeTrack();
+        }
+      });
+      snapshotNativeTrack();
       playerSyncAttached = true;
     }
 
+    const preloadCurrentRoute = () => {
+      const path = Spicetify?.Platform?.History?.location?.pathname || "";
+      const m = path.match(/^\/(playlist|album)\/([A-Za-z0-9]+)$/);
+      if (m) preloadContext(`spotify:${m[1]}:${m[2]}`);
+      else if (path.startsWith("/collection/tracks")) preloadContext("spotify:collection:tracks");
+    };
+
     if (!routeListenerAttached && Spicetify?.Platform?.History?.listen) {
       Spicetify.Platform.History.listen(() => {
+        preloadCurrentRoute();
         setTimeout(scanVisibleRows, 250);
       });
       routeListenerAttached = true;
     }
+    preloadCurrentRoute();
   }
 
   async function init() {
