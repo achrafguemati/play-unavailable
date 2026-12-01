@@ -6,7 +6,7 @@
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.8.1";
+  const VERSION = "1.8.2";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const STORAGE_LAST_SESSION = "pu:lastSession:v1";
   const TRACK_DEFS = ["getTrack", "queryTrack", "fetchTrack", "track"];
@@ -1740,7 +1740,7 @@
     if (_puDbPromise) return _puDbPromise;
     _puDbPromise = new Promise((resolve) => {
       try {
-        const req = indexedDB.open("play-unavailable-db", 1);
+        const req = indexedDB.open("play-unavailable-db", 2);
         req.onupgradeneeded = () => {
           const db = req.result;
           if (!db.objectStoreNames.contains("state")) db.createObjectStore("state");
@@ -3168,15 +3168,15 @@
 
     for (let i = 0; i < 30; i++) {
       if (activeSession) return;
-      if (Spicetify?.Player?.data?.isPaused === false) {
-        clearLastSession();
-        return;
-      }
       if (ensurePlaybarMirrors()) break;
       await new Promise((r) => setTimeout(r, 200));
     }
 
-    if (activeSession || Spicetify?.Player?.data?.isPaused === false) return;
+    if (activeSession) return;
+    if (Spicetify?.Player?.data?.isPaused === false) {
+      clearLastSession();
+      return;
+    }
 
     metadataCache.set(saved.meta.uri, saved.meta);
     if (saved.contextUri) preloadContext(saved.contextUri);
