@@ -6,7 +6,7 @@
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.9.0";
+  const VERSION = "1.9.1";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const STORAGE_LAST_SESSION = "pu:lastSession:v1";
   const TRACK_DEFS = ["getTrack", "queryTrack", "fetchTrack", "track"];
@@ -194,6 +194,7 @@
       [data-pu-unplayable="true"] .main-trackList-rowMainContent,
       [data-pu-unplayable="true"] .main-trackList-rowSectionVariable,
       [data-pu-unplayable="true"] .main-trackList-rowSectionVariable > *,
+      [data-pu-unplayable="true"] .main-trackList-rowSectionEnd,
       [data-pu-unplayable="true"] .main-trackList-duration {
         opacity: 1 !important;
         filter: none !important;
@@ -220,7 +221,7 @@
         vertical-align: middle;
         transition: opacity 120ms ease, transform 120ms ease;
       }
-      .pu-row-sign {
+      main [role="row"] .pu-row-sign {
         position: absolute;
         right: calc(100% + 6px);
         top: 50%;
@@ -233,10 +234,11 @@
         background: transparent;
         padding: 0;
         z-index: 2;
+        opacity: 0.78 !important;
       }
-      [data-pu-unplayable="true"]:hover .pu-row-sign,
-      [data-pu-active-row="true"] .pu-row-sign {
-        opacity: 1;
+      main [role="row"][data-pu-unplayable="true"]:hover .pu-row-sign,
+      main [role="row"][data-pu-active-row="true"] .pu-row-sign {
+        opacity: 1 !important;
       }
       .pu-row-sign:hover {
         transform: translateY(-50%) scale(1.12);
