@@ -6,7 +6,7 @@
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.8.9";
+  const VERSION = "1.9.0";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const STORAGE_LAST_SESSION = "pu:lastSession:v1";
   const TRACK_DEFS = ["getTrack", "queryTrack", "fetchTrack", "track"];
@@ -205,6 +205,10 @@
       }
 
       /* Subtle native-style icon marking tracks unlocked by Play Unavailable */
+      main [role="row"][data-pu-unplayable="true"] .main-trackList-rowSectionEnd {
+        position: relative !important;
+        overflow: visible !important;
+      }
       .pu-unavail-sign {
         display: inline-flex;
         align-items: center;
@@ -217,18 +221,25 @@
         transition: opacity 120ms ease, transform 120ms ease;
       }
       .pu-row-sign {
-        margin-right: 10px;
+        position: absolute;
+        right: calc(100% + 6px);
+        top: 50%;
+        transform: translateY(-50%);
+        width: 22px;
+        height: 22px;
+        margin: 0;
         cursor: pointer;
         border: none;
         background: transparent;
-        padding: 2px;
+        padding: 0;
+        z-index: 2;
       }
       [data-pu-unplayable="true"]:hover .pu-row-sign,
       [data-pu-active-row="true"] .pu-row-sign {
         opacity: 1;
       }
       .pu-row-sign:hover {
-        transform: scale(1.12);
+        transform: translateY(-50%) scale(1.12);
       }
 
       /* Suppress stale green highlight on previously paused Spotify track while unavailable track plays */
