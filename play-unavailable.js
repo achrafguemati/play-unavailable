@@ -6,7 +6,7 @@
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.12.0";
+  const VERSION = "1.13.0";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const STORAGE_LAST_SESSION = "pu:lastSession:v1";
   const CONTEXT_TRACKS_TTL = 10 * 60 * 1000;
@@ -1040,9 +1040,10 @@
       .filter(Boolean);
   }
 
-  // "الجزء"/"الموسم" variants are different songs, but when the Spotify track
-  // is the base theme and only part uploads exist, the most popular part is the
-  // real song people know.
+  // "الجزء"/"الموسم" variants are different songs. For a base theme, use the
+  // first song in the search list, in YouTube order. This includes instalment
+  // uploads: whatever the list shows first is the version people mean. A
+  // specific instalment track keeps the normal scoring so that part wins.
   const PART_MARKER_RE = /الجز|الموسم|موسم|season|part/i;
 
   function hasMarker(text, markers) {
@@ -1076,30 +1077,33 @@
     return false;
   }
 
-  function pickPopularPartSong(candidates, meta) {
+  function pickFirstListSong(candidates, meta) {
     const targetTitle = normalizeText(cleanTitleForQuery(meta.name));
     if (PART_MARKER_RE.test(targetTitle)) return null;
 
-    let best = null;
-    for (const candidate of candidates) {
+    let first = null;
+    let firstKey = null;
+    for (let i = 0; i < candidates.length; i++) {
+      const candidate = candidates[i];
       if (candidate._titleMatched === false) continue;
       if (!(candidate.duration >= 45 && candidate.duration <= 600)) continue;
-      if (!(Number(candidate.views) > 0)) continue;
-      if (!PART_MARKER_RE.test(normalizeText(candidate.title))) continue;
-      if (!isSongUpload(candidate)) continue;
+      // A theme upload can be titled exactly like the show, with no marker
+      // ("داي الشجاع"). Treat that as a song too.
+      if (!isSongUpload(candidate) && normalizeText(candidate.title) !== targetTitle) continue;
       if (isClipUpload(candidate, targetTitle)) continue;
-      if (!best || Number(candidate.views) > Number(best.views)) best = candidate;
+      // The bare-title search is authoritative: YouTube ranks the song people
+      // mean first for it. Other queries only fill in when it has no usable
+      // result, so a tie can never pick a different instalment.
+      const bare = Number(candidate.bareRank);
+      const key = Number.isFinite(bare)
+        ? [0, bare]
+        : [1, Number.isFinite(Number(candidate.rank)) ? Number(candidate.rank) : i];
+      if (!firstKey || key[0] < firstKey[0] || (key[0] === firstKey[0] && key[1] < firstKey[1])) {
+        firstKey = key;
+        first = candidate;
+      }
     }
-    return best;
-  }
-
-  // A part upload should replace the direct pick only when it is clearly the
-  // version people mean: far more viewed (3x and at least 1M more) than the
-  // direct match.
-  function isPopularPartDominant(part, best) {
-    const partViews = Number(part.views) || 0;
-    const bestViews = Number(best.views) || 0;
-    return partViews > 0 && partViews >= Math.max(bestViews * 3, bestViews + 1000000);
+    return first;
   }
 
   function scoreYouTubeCandidate(cand, meta) {
@@ -1281,7 +1285,7 @@
     if (memCached?.items?.length && Date.now() - (Number(memCached.fetchedAt) || 0) < YT_CANDIDATES_TTL) {
       return memCached.items;
     }
-    const idbCached = await idbGetValue(`cand4:${meta.uri}`).catch(() => null);
+    const idbCached = await idbGetValue(`cand5:${meta.uri}`).catch(() => null);
     if (idbCached?.items?.length && Date.now() - (idbCached.at || 0) < YT_CANDIDATES_TTL) {
       ytCandidateCache.set(meta.uri, { items: idbCached.items, fetchedAt: Date.now() });
       return idbCached.items;
@@ -1310,24 +1314,34 @@
     ];
 
     const byId = new Map();
-    const merge = (list) => {
+    const merge = (list, isBare) => {
       for (const item of list || []) {
         const prev = byId.get(item.videoId);
-        if (!prev) byId.set(item.videoId, item);
-        else if (
-          Number.isFinite(item.rank) &&
-          (!Number.isFinite(prev.rank) || item.rank < prev.rank)
-        ) {
-          byId.set(item.videoId, { ...prev, rank: item.rank });
+        if (!prev) {
+          byId.set(item.videoId,
+            isBare && Number.isFinite(item.rank)
+              ? { ...item, bareRank: item.rank }
+              : item);
+          continue;
         }
+        const patch = {};
+        if (Number.isFinite(item.rank) && (!Number.isFinite(prev.rank) || item.rank < prev.rank)) {
+          patch.rank = item.rank;
+        }
+        if (isBare && Number.isFinite(item.rank) &&
+          (!Number.isFinite(prev.bareRank) || item.rank < prev.bareRank)) {
+          patch.bareRank = item.rank;
+        }
+        if (Object.keys(patch).length) byId.set(item.videoId, { ...prev, ...patch });
       }
     };
 
     await Promise.all(
       queries.map(async (qStr) => {
+        const isBare = qStr === queries[0];
         const settled = await Promise.allSettled(providers.map((fn) => fn(qStr)));
         for (const r of settled) {
-          if (r.status === "fulfilled") merge(r.value);
+          if (r.status === "fulfilled") merge(r.value, isBare);
         }
       })
     );
@@ -1341,18 +1355,18 @@
     const titleMatchedOnly = scored.filter((c) => c._titleMatched !== false);
     let ranked = titleMatchedOnly.length ? titleMatchedOnly : scored;
 
-    // When the track is the base theme and only part uploads exist, the most
-    // popular part is the real song people know. Only override a direct pick
-    // when the part is overwhelmingly more popular.
-    const popularPart = pickPopularPartSong(ranked, meta);
-    if (popularPart && (!ranked[0] || isPopularPartDominant(popularPart, ranked[0]))) {
-      ranked = [popularPart, ...ranked.filter((c) => c.videoId !== popularPart.videoId)];
+    // For a base theme, use the first song in the search list, including
+    // instalment uploads. No view counting. Promote it before the top-6 cut so
+    // the cached list always contains it.
+    const firstSong = pickFirstListSong(ranked, meta);
+    if (firstSong) {
+      ranked = [firstSong, ...ranked.filter((c) => c.videoId !== firstSong.videoId)];
     }
     ranked = ranked.slice(0, 6);
 
     if (ranked.length) {
       ytCandidateCache.set(meta.uri, { items: ranked, fetchedAt: Date.now() });
-      idbSetValue(`cand4:${meta.uri}`, { items: ranked, at: Date.now() });
+      idbSetValue(`cand5:${meta.uri}`, { items: ranked, at: Date.now() });
     }
     return ranked;
   }
