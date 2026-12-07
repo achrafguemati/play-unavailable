@@ -6,7 +6,7 @@
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.11.6";
+  const VERSION = "1.12.0";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const STORAGE_LAST_SESSION = "pu:lastSession:v1";
   const CONTEXT_TRACKS_TTL = 10 * 60 * 1000;
@@ -1040,6 +1040,68 @@
       .filter(Boolean);
   }
 
+  // "الجزء"/"الموسم" variants are different songs, but when the Spotify track
+  // is the base theme and only part uploads exist, the most popular part is the
+  // real song people know.
+  const PART_MARKER_RE = /الجز|الموسم|موسم|season|part/i;
+
+  function hasMarker(text, markers) {
+    for (const marker of markers) {
+      const norm = normalizeText(marker);
+      if (norm && text.includes(norm)) return true;
+    }
+    return false;
+  }
+
+  function isSongUpload(candidate) {
+    const title = normalizeText(candidate.title);
+    const channel = normalizeText(candidate.channel);
+    return (
+      hasMarker(title, SONG_MARKERS) ||
+      hasMarker(channel, SONG_MARKERS) ||
+      hasMarker(title, POSITIVE_MARKERS) ||
+      hasMarker(channel, POSITIVE_MARKERS)
+    );
+  }
+
+  function isClipUpload(candidate, targetTitle) {
+    const title = normalizeText(candidate.title);
+    const channel = normalizeText(candidate.channel);
+    for (const marker of CLIP_MARKERS) {
+      const norm = normalizeText(marker);
+      if (norm && !targetTitle.includes(norm) && (title.includes(norm) || channel.includes(norm))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function pickPopularPartSong(candidates, meta) {
+    const targetTitle = normalizeText(cleanTitleForQuery(meta.name));
+    if (PART_MARKER_RE.test(targetTitle)) return null;
+
+    let best = null;
+    for (const candidate of candidates) {
+      if (candidate._titleMatched === false) continue;
+      if (!(candidate.duration >= 45 && candidate.duration <= 600)) continue;
+      if (!(Number(candidate.views) > 0)) continue;
+      if (!PART_MARKER_RE.test(normalizeText(candidate.title))) continue;
+      if (!isSongUpload(candidate)) continue;
+      if (isClipUpload(candidate, targetTitle)) continue;
+      if (!best || Number(candidate.views) > Number(best.views)) best = candidate;
+    }
+    return best;
+  }
+
+  // A part upload should replace the direct pick only when it is clearly the
+  // version people mean: far more viewed (3x and at least 1M more) than the
+  // direct match.
+  function isPopularPartDominant(part, best) {
+    const partViews = Number(part.views) || 0;
+    const bestViews = Number(best.views) || 0;
+    return partViews > 0 && partViews >= Math.max(bestViews * 3, bestViews + 1000000);
+  }
+
   function scoreYouTubeCandidate(cand, meta) {
     const normCandTitle = normalizeText(cand.title);
     const normChannel = normalizeText(cand.channel);
@@ -1219,7 +1281,7 @@
     if (memCached?.items?.length && Date.now() - (Number(memCached.fetchedAt) || 0) < YT_CANDIDATES_TTL) {
       return memCached.items;
     }
-    const idbCached = await idbGetValue(`cand3:${meta.uri}`).catch(() => null);
+    const idbCached = await idbGetValue(`cand4:${meta.uri}`).catch(() => null);
     if (idbCached?.items?.length && Date.now() - (idbCached.at || 0) < YT_CANDIDATES_TTL) {
       ytCandidateCache.set(meta.uri, { items: idbCached.items, fetchedAt: Date.now() });
       return idbCached.items;
@@ -1277,11 +1339,20 @@
       })
       .sort((a, b) => b.score - a.score);
     const titleMatchedOnly = scored.filter((c) => c._titleMatched !== false);
-    const ranked = (titleMatchedOnly.length ? titleMatchedOnly : scored).slice(0, 6);
+    let ranked = titleMatchedOnly.length ? titleMatchedOnly : scored;
+
+    // When the track is the base theme and only part uploads exist, the most
+    // popular part is the real song people know. Only override a direct pick
+    // when the part is overwhelmingly more popular.
+    const popularPart = pickPopularPartSong(ranked, meta);
+    if (popularPart && (!ranked[0] || isPopularPartDominant(popularPart, ranked[0]))) {
+      ranked = [popularPart, ...ranked.filter((c) => c.videoId !== popularPart.videoId)];
+    }
+    ranked = ranked.slice(0, 6);
 
     if (ranked.length) {
       ytCandidateCache.set(meta.uri, { items: ranked, fetchedAt: Date.now() });
-      idbSetValue(`cand3:${meta.uri}`, { items: ranked, at: Date.now() });
+      idbSetValue(`cand4:${meta.uri}`, { items: ranked, at: Date.now() });
     }
     return ranked;
   }
