@@ -6,7 +6,7 @@
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.14.0";
+  const VERSION = "1.14.1";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const STORAGE_LAST_SESSION = "pu:lastSession:v1";
   const CONTEXT_TRACKS_TTL = 10 * 60 * 1000;
@@ -1099,12 +1099,30 @@
       if (!(candidate.duration >= 45 && candidate.duration <= 600)) continue;
       const titleNorm = normalizeText(candidate.title);
       const channelNorm = normalizeText(candidate.channel || candidate.uploader || "");
-      const artistMatched = preferArtist && normArtists.some((artist) =>
-        titleNorm.includes(artist) || channelNorm.includes(artist)
-      );
-      // A theme upload can be titled exactly like the show, and a normal track
-      // is often uploaded without a marker: both are still songs.
-      if (!isSongUpload(candidate) && titleNorm !== targetTitle && !artistMatched) continue;
+      const titleCompact = titleNorm.replace(/\s+/g, "");
+      const channelCompact = channelNorm.replace(/\s+/g, "");
+      const artistMatched = preferArtist && normArtists.some((artist) => {
+        const compactArtist = artist.replace(/\s+/g, "");
+        return (
+          titleNorm.includes(artist) ||
+          channelNorm.includes(artist) ||
+          titleCompact.includes(compactArtist) ||
+          channelCompact.includes(compactArtist)
+        );
+      });
+      // A normal song must name its artist and its title: that keeps a
+      // same-titled song by someone else out of the pick. A theme upload can
+      // instead be titled like the show itself, or marked as a song.
+      if (preferArtist) {
+        if (!artistMatched) continue;
+      } else if (
+        !isSongUpload(candidate) &&
+        titleNorm !== targetTitle &&
+        !titleNorm.startsWith(targetTitle + " ") &&
+        !titleNorm.endsWith(" " + targetTitle)
+      ) {
+        continue;
+      }
       if (isClipUpload(candidate, targetTitle)) continue;
       // A normal song is found through "artist + title", so that list is
       // authoritative. A Spacetoon theme is found through the bare show name,
@@ -1306,7 +1324,7 @@
     if (memCached?.items?.length && Date.now() - (Number(memCached.fetchedAt) || 0) < YT_CANDIDATES_TTL) {
       return memCached.items;
     }
-    const idbCached = await idbGetValue(`cand6:${meta.uri}`).catch(() => null);
+    const idbCached = await idbGetValue(`cand7:${meta.uri}`).catch(() => null);
     if (idbCached?.items?.length && Date.now() - (idbCached.at || 0) < YT_CANDIDATES_TTL) {
       ytCandidateCache.set(meta.uri, { items: idbCached.items, fetchedAt: Date.now() });
       return idbCached.items;
@@ -1384,7 +1402,7 @@
 
     if (ranked.length) {
       ytCandidateCache.set(meta.uri, { items: ranked, fetchedAt: Date.now() });
-      idbSetValue(`cand6:${meta.uri}`, { items: ranked, at: Date.now() });
+      idbSetValue(`cand7:${meta.uri}`, { items: ranked, at: Date.now() });
     }
     return ranked;
   }
