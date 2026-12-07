@@ -6,7 +6,7 @@
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.13.0";
+  const VERSION = "1.14.0";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const STORAGE_LAST_SESSION = "pu:lastSession:v1";
   const CONTEXT_TRACKS_TTL = 10 * 60 * 1000;
@@ -1077,9 +1077,19 @@
     return false;
   }
 
-  function pickFirstListSong(candidates, meta) {
+  function isThemeTrack(meta) {
+    const artists = (meta.artists || []).map(normalizeText);
+    return artists.some((artist) =>
+      artist.includes("spacetoon") ||
+      artist.includes("سبيستون") ||
+      artist.includes("سبيس تون")
+    );
+  }
+
+  function pickFirstListSong(candidates, meta, preferArtist) {
     const targetTitle = normalizeText(cleanTitleForQuery(meta.name));
     if (PART_MARKER_RE.test(targetTitle)) return null;
+    const normArtists = (meta.artists || []).map(normalizeText).filter(Boolean);
 
     let first = null;
     let firstKey = null;
@@ -1087,17 +1097,28 @@
       const candidate = candidates[i];
       if (candidate._titleMatched === false) continue;
       if (!(candidate.duration >= 45 && candidate.duration <= 600)) continue;
-      // A theme upload can be titled exactly like the show, with no marker
-      // ("داي الشجاع"). Treat that as a song too.
-      if (!isSongUpload(candidate) && normalizeText(candidate.title) !== targetTitle) continue;
+      const titleNorm = normalizeText(candidate.title);
+      const channelNorm = normalizeText(candidate.channel || candidate.uploader || "");
+      const artistMatched = preferArtist && normArtists.some((artist) =>
+        titleNorm.includes(artist) || channelNorm.includes(artist)
+      );
+      // A theme upload can be titled exactly like the show, and a normal track
+      // is often uploaded without a marker: both are still songs.
+      if (!isSongUpload(candidate) && titleNorm !== targetTitle && !artistMatched) continue;
       if (isClipUpload(candidate, targetTitle)) continue;
-      // The bare-title search is authoritative: YouTube ranks the song people
-      // mean first for it. Other queries only fill in when it has no usable
-      // result, so a tie can never pick a different instalment.
+      // A normal song is found through "artist + title", so that list is
+      // authoritative. A Spacetoon theme is found through the bare show name,
+      // but only near the top: deeper results are unrelated.
       const bare = Number(candidate.bareRank);
-      const key = Number.isFinite(bare)
-        ? [0, bare]
-        : [1, Number.isFinite(Number(candidate.rank)) ? Number(candidate.rank) : i];
+      const artist = Number(candidate.artistRank);
+      const primary = preferArtist
+        ? artist
+        : (Number.isFinite(bare) && bare <= 5 ? bare : undefined);
+      const secondary = preferArtist ? bare : artist;
+      let key;
+      if (Number.isFinite(primary)) key = [0, primary];
+      else if (Number.isFinite(secondary)) key = [1, secondary];
+      else key = [2, Number.isFinite(Number(candidate.rank)) ? Number(candidate.rank) : i];
       if (!firstKey || key[0] < firstKey[0] || (key[0] === firstKey[0] && key[1] < firstKey[1])) {
         firstKey = key;
         first = candidate;
@@ -1285,7 +1306,7 @@
     if (memCached?.items?.length && Date.now() - (Number(memCached.fetchedAt) || 0) < YT_CANDIDATES_TTL) {
       return memCached.items;
     }
-    const idbCached = await idbGetValue(`cand5:${meta.uri}`).catch(() => null);
+    const idbCached = await idbGetValue(`cand6:${meta.uri}`).catch(() => null);
     if (idbCached?.items?.length && Date.now() - (idbCached.at || 0) < YT_CANDIDATES_TTL) {
       ytCandidateCache.set(meta.uri, { items: idbCached.items, fetchedAt: Date.now() });
       return idbCached.items;
@@ -1318,21 +1339,18 @@
       for (const item of list || []) {
         const prev = byId.get(item.videoId);
         if (!prev) {
-          byId.set(item.videoId,
-            isBare && Number.isFinite(item.rank)
-              ? { ...item, bareRank: item.rank }
-              : item);
+          const entry = { ...item };
+          if (Number.isFinite(item.rank)) {
+            entry[isBare ? "bareRank" : "artistRank"] = item.rank;
+          }
+          byId.set(item.videoId, entry);
           continue;
         }
-        const patch = {};
-        if (Number.isFinite(item.rank) && (!Number.isFinite(prev.rank) || item.rank < prev.rank)) {
-          patch.rank = item.rank;
+        if (Number.isFinite(item.rank)) {
+          if (!Number.isFinite(prev.rank) || item.rank < prev.rank) prev.rank = item.rank;
+          const key = isBare ? "bareRank" : "artistRank";
+          if (!Number.isFinite(prev[key]) || item.rank < prev[key]) prev[key] = item.rank;
         }
-        if (isBare && Number.isFinite(item.rank) &&
-          (!Number.isFinite(prev.bareRank) || item.rank < prev.bareRank)) {
-          patch.bareRank = item.rank;
-        }
-        if (Object.keys(patch).length) byId.set(item.videoId, { ...prev, ...patch });
       }
     };
 
@@ -1358,7 +1376,7 @@
     // For a base theme, use the first song in the search list, including
     // instalment uploads. No view counting. Promote it before the top-6 cut so
     // the cached list always contains it.
-    const firstSong = pickFirstListSong(ranked, meta);
+    const firstSong = pickFirstListSong(ranked, meta, !isThemeTrack(meta));
     if (firstSong) {
       ranked = [firstSong, ...ranked.filter((c) => c.videoId !== firstSong.videoId)];
     }
@@ -1366,7 +1384,7 @@
 
     if (ranked.length) {
       ytCandidateCache.set(meta.uri, { items: ranked, fetchedAt: Date.now() });
-      idbSetValue(`cand5:${meta.uri}`, { items: ranked, at: Date.now() });
+      idbSetValue(`cand6:${meta.uri}`, { items: ranked, at: Date.now() });
     }
     return ranked;
   }
