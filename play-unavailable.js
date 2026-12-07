@@ -6,7 +6,7 @@
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.11.5";
+  const VERSION = "1.11.6";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const STORAGE_LAST_SESSION = "pu:lastSession:v1";
   const CONTEXT_TRACKS_TTL = 10 * 60 * 1000;
@@ -57,6 +57,7 @@
     "reverb",
     "sped up",
     "8d audio",
+    "8d",
     "reaction",
     "review",
     "tutorial",
@@ -71,8 +72,6 @@
     "best of",
     "album complet",
     "full album",
-    "live",
-    "en live",
     "concert",
     "festival",
     "extrait",
@@ -83,6 +82,117 @@
     "shorts",
     "#shorts",
   ];
+
+  // Uploads that are not the song itself: scenes, sketches, nostalgia
+  // montages, TV-schedule clips, interviews, etc. These must never win over
+  // an actual song upload.
+  const CLIP_MARKERS = [
+    "ذكريات",
+    "سكيتش",
+    "كشف",
+    "تحولات",
+    "مشهد",
+    "مشاهد",
+    "مقطع",
+    "مقاطع",
+    "لقطات",
+    "حلقه",
+    "حلقة",
+    "حلقات",
+    "الحلقه",
+    "الحلقة",
+    "برنامج",
+    "لقاء",
+    "كواليس",
+    "اعلان",
+    "إعلان",
+    "تيزر",
+    "فاصل",
+    "مواعيد",
+    "تشاهدون",
+    "تحدي",
+    "مقتطف",
+    "مدبلج",
+    "ميدلي",
+    "medley",
+    "dance mix",
+    "ريمكس",
+    "remix",
+    "challenge",
+    "compilation",
+    "بدون موسيقي",
+    "بدون موسيقى",
+    "كاريوكي",
+    "karaoke",
+    "مسرعه",
+    "مسرعة",
+    "بطيئه",
+    "بطيئة",
+  ];
+
+  // Words that signal a real song/theme upload.
+  const SONG_MARKERS = [
+    "اغنيه",
+    "اغنية",
+    "أغنية",
+    "شاره",
+    "شارة",
+    "مقدمه",
+    "مقدمة",
+    "opening",
+    "intro",
+    "official audio",
+    "official video",
+    "official lyric",
+    "lyrics",
+    "كلمات",
+    "vevo",
+    "topic",
+    "song",
+  ];
+
+  // Different instalments of the same franchise are different songs.
+  const SEQUEL_MARKERS = [
+    "زد",
+    "كاي",
+    "z",
+    "kai",
+    "سوبر",
+    "super",
+    "gt",
+    "شيبودن",
+    "shippuden",
+    "الموسم",
+    "موسم",
+    "season",
+    "بروثيرود",
+    "brotherhood",
+    "جديد",
+    "جديده",
+    "new",
+  ];
+
+  // Words that decorate a song title but do not change which song it is.
+  const DECORATION_WORDS = new Set(
+    [
+      "شاره", "بدايه", "نهايه", "اغنيه", "مع", "الكلمات", "كلمات", "بدون",
+      "موسيقي", "official", "audio", "video", "lyrics", "lyric", "clip",
+      "opening", "intro", "ending", "ost", "hd", "hq", "4k", "remaster",
+      "remastered", "version", "clean", "explicit", "سبيس", "تون", "سبيستون",
+      "spacetoon", "كرتون", "انمي", "anime", "tv", "full", "song", "track",
+      "topic", "vevo", "music", "قناه", "channel", "حفله", "live", "لايف",
+      "concert", "من", "في", "علي", "الي", "و", "the", "a", "of", "and",
+      "feat", "ft", "with", "اصلي", "اصليه", "رسمي", "رسميه", "كامل", "كامله",
+      "قديم", "قديمه", "جديد", "جديده", "new",
+    ].map((w) => normalizeText(w))
+  );
+
+  function stemWord(word) {
+    let s = String(word || "");
+    if (s.length > 3 && s.startsWith("ال")) s = s.slice(2);
+    if (s.length > 3 && s.endsWith("ه")) s = s.slice(0, -1);
+    return s;
+  }
 
   const ICON_PLAY_SVG =
     '<svg role="img" aria-hidden="true" viewBox="0 0 16 16" width="16" height="16" fill="currentColor"><path d="M3 1.713a.7.7 0 0 1 1.05-.607l10.89 6.288a.7.7 0 0 1 0 1.212L4.05 14.894A.7.7 0 0 1 3 14.288z"></path></svg>';
@@ -208,6 +318,15 @@
       .normalize("NFD")
       .replace(/[\u0300-\u036f]/g, "")
       .toLowerCase()
+      // Fold Arabic so hamza/alef/ya/ta-marbuta variants compare equal.
+      .replace(/[\u064B-\u065F\u0670]/g, "")
+      .replace(/\u0640/g, "")
+      .replace(/[أإآٱ]/g, "ا")
+      .replace(/ى/g, "ي")
+      .replace(/ة/g, "ه")
+      .replace(/ؤ/g, "و")
+      .replace(/ئ/g, "ي")
+      .replace(/ء/g, "")
       .replace(/[\[\(][^\]\)]*(?:feat|ft|with|official|audio|video|remaster|version|clean|explicit)[^\]\)]*[\]\)]/gi, " ")
       .replace(/[^a-z0-9\u0600-\u06ff\u0400-\u04ff]+/gi, " ")
       .replace(/\s+/g, " ")
@@ -216,6 +335,9 @@
 
   function cleanTitleForQuery(title) {
     return String(title || "")
+      // Drop a leading "(Live)" / "[Live]" marker so the title/search uses the
+      // bare song name, e.g. "(Live) داي الشجاع" -> "داي الشجاع".
+      .replace(/^\s*[\[\(]\s*(?:live|لايف|حفلة|حفله|حفل|concert)(?:\s+(?:version|edit|recording|session))?\s*[\]\)]\s*/i, "")
       .replace(/\s*[\[\(](?:feat\.?|ft\.?|with)\s+[^\]\)]+[\]\)]/gi, "")
       .replace(/\s+-\s+(?:remaster(?:ed)?|single version|album version|explicit|clean).*$/i, "")
       .replace(/\s+/g, " ")
@@ -879,7 +1001,7 @@
     );
     const items = Array.isArray(data?.items) ? data.items : [];
     return items
-      .map((it) => {
+      .map((it, rank) => {
         const videoId = extractYouTubeId(it.url);
         if (!videoId) return null;
         return {
@@ -889,6 +1011,7 @@
           verified: Boolean(it.uploaderVerified),
           duration: Number(it.duration) || 0,
           views: Number(it.views) || 0,
+          rank,
         };
       })
       .filter(Boolean);
@@ -901,7 +1024,7 @@
     );
     const items = Array.isArray(data) ? data : [];
     return items
-      .map((it) => {
+      .map((it, rank) => {
         const videoId = extractYouTubeId(it.videoId);
         if (!videoId) return null;
         return {
@@ -911,6 +1034,7 @@
           verified: Boolean(it.authorVerified),
           duration: Number(it.lengthSeconds) || 0,
           views: Number(it.viewCount) || 0,
+          rank,
         };
       })
       .filter(Boolean);
@@ -1000,13 +1124,86 @@
       }
     }
 
+    // Reject scenes, sketches, nostalgia montages, TV clips, etc. A real song
+    // upload must win even when the clip title contains the song name.
+    for (const clip of CLIP_MARKERS) {
+      const marker = normalizeText(clip);
+      if (
+        marker &&
+        !targetTitle.includes(marker) &&
+        (normCandTitle.includes(marker) || normChannel.includes(marker))
+      ) {
+        score -= 130;
+      }
+    }
+
+    const candWordList = normCandTitle.split(" ").filter(Boolean);
+    const candWords = new Set(candWordList);
+    const targetWords = new Set(targetTitle.split(" ").filter(Boolean));
+
+    // A different instalment ("Z Kai", "Super", "Season 2") is a different song.
+    for (const sequel of SEQUEL_MARKERS) {
+      if (candWords.has(sequel) && !targetWords.has(sequel)) score -= 70;
+    }
+
+    // "الجزء الثاني/الثالث" are different songs from the base theme.
+    if (/الجز/.test(normCandTitle) && !/الجز/.test(targetTitle)) {
+      score -= 150;
+    }
+
+    // Reward uploads that clearly present themselves as a song/theme.
+    for (const song of SONG_MARKERS) {
+      const marker = normalizeText(song);
+      if (marker && (normCandTitle.includes(marker) || normChannel.includes(marker))) {
+        score += 25;
+        break;
+      }
+    }
+
+    // Precision: a candidate that adds several significant words is usually a
+    // different song ("دروب ريمي - أمي كم أهواها" vs just "ريمي").
+    if (titleMatched) {
+      const allowed = new Set();
+      const addAllowed = (word) => {
+        if (!word) return;
+        allowed.add(word);
+        allowed.add(stemWord(word));
+      };
+      for (const w of targetWords) addAllowed(w);
+      for (const a of normArtists) for (const w of a.split(" ")) addAllowed(w);
+      for (const w of normChannel.split(" ")) addAllowed(w);
+      // Ignore words in the other script: bilingual titles like
+      // "Abtal el Digital ... ابطال الديجيتال" are translations, not extra songs.
+      const targetIsArabic = /[\u0600-\u06FF]/.test(targetTitle);
+      const extras = candWordList.filter((w) => {
+        if (w.length < 3) return false;
+        const isArabicWord = /[\u0600-\u06FF]/.test(w);
+        if (isArabicWord !== targetIsArabic) return false;
+        return (
+          !allowed.has(w) &&
+          !allowed.has(stemWord(w)) &&
+          !DECORATION_WORDS.has(w) &&
+          !DECORATION_WORDS.has(stemWord(w))
+        );
+      });
+      if (extras.length) score -= Math.min(300, extras.length * 80);
+    }
+
     if (targetDurSec > 0 && cand.duration > 0) {
       const diff = Math.abs(cand.duration - targetDurSec);
-      if (diff <= 3) score += 50;
-      else if (diff <= 8) score += 35;
-      else if (diff <= 18) score += 18;
-      else if (diff <= 40) score += 4;
-      else if (diff > 90) score -= 55;
+      if (diff <= 3) score += 150;
+      else if (diff <= 8) score += 120;
+      else if (diff <= 15) score += 60;
+      else if (diff > 50) score -= 150;
+      else if (diff > 30) score -= 40;
+    }
+
+    // YouTube's own ranking is a useful tiebreaker: the first results are
+    // usually the official song. Keep it moderate so a popular same-titled
+    // song by another artist cannot outrank the real one.
+    const rank = Number(cand.rank);
+    if (Number.isFinite(rank) && rank >= 0) {
+      score += Math.max(0, 110 - rank * 14);
     }
 
     if (cand.views > 0) {
@@ -1022,41 +1219,56 @@
     if (memCached?.items?.length && Date.now() - (Number(memCached.fetchedAt) || 0) < YT_CANDIDATES_TTL) {
       return memCached.items;
     }
-    const idbCached = await idbGetValue(`cand:${meta.uri}`).catch(() => null);
+    const idbCached = await idbGetValue(`cand3:${meta.uri}`).catch(() => null);
     if (idbCached?.items?.length && Date.now() - (idbCached.at || 0) < YT_CANDIDATES_TTL) {
       ytCandidateCache.set(meta.uri, { items: idbCached.items, fetchedAt: Date.now() });
       return idbCached.items;
     }
 
-    const cleanTitle = cleanTitleForQuery(meta.name);
-    const artistsText = (meta.artists || []).slice(0, 2).join(" ");
-    const rawQuery = [artistsText, cleanTitle].filter(Boolean).join(" ").replace(/\s+/g, " ").trim();
-    const asciiQuery = rawQuery.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+    // Search the bare title (YouTube ranks the official song first) and also
+    // "artist + title" (needed for generic titles like "Paralysé"). Merge every
+    // provider so a fast-but-poor result list cannot hide the right video.
+    const rawQuery = cleanTitleForQuery(meta.name).replace(/\s+/g, " ").trim();
     if (!rawQuery) return [];
 
-    const runSearch = async (qStr) => {
-      const providers = [
-        ...PIPED_INSTANCES.map((u) => () => searchPiped(u, qStr)),
-        ...INVIDIOUS_INSTANCES.map((u) => () => searchInvidious(u, qStr)),
-      ];
-      return await Promise.any(
-        providers.map(async (fn) => {
-          const list = await fn();
-          if (!list || !list.length) throw new Error("Empty search result");
-          return list;
-        })
-      );
-    };
+    const artistsText = (meta.artists || []).slice(0, 2).join(" ").trim();
+    const primaryArtist = meta.artists?.[0] || "";
+    const queries = [rawQuery];
+    if (
+      artistsText &&
+      primaryArtist &&
+      !normalizeText(rawQuery).includes(normalizeText(primaryArtist))
+    ) {
+      queries.push(`${artistsText} ${rawQuery}`.replace(/\s+/g, " ").trim());
+    }
+
+    const providers = [
+      ...PIPED_INSTANCES.map((u) => (q) => searchPiped(u, q)),
+      ...INVIDIOUS_INSTANCES.map((u) => (q) => searchInvidious(u, q)),
+    ];
 
     const byId = new Map();
-    try {
-      const winner = await (asciiQuery !== rawQuery
-        ? Promise.any([runSearch(rawQuery), runSearch(asciiQuery)])
-        : runSearch(rawQuery));
-      for (const item of winner || []) {
-        if (!byId.has(item.videoId)) byId.set(item.videoId, item);
+    const merge = (list) => {
+      for (const item of list || []) {
+        const prev = byId.get(item.videoId);
+        if (!prev) byId.set(item.videoId, item);
+        else if (
+          Number.isFinite(item.rank) &&
+          (!Number.isFinite(prev.rank) || item.rank < prev.rank)
+        ) {
+          byId.set(item.videoId, { ...prev, rank: item.rank });
+        }
       }
-    } catch {}
+    };
+
+    await Promise.all(
+      queries.map(async (qStr) => {
+        const settled = await Promise.allSettled(providers.map((fn) => fn(qStr)));
+        for (const r of settled) {
+          if (r.status === "fulfilled") merge(r.value);
+        }
+      })
+    );
 
     const scored = Array.from(byId.values())
       .map((cand) => {
@@ -1069,7 +1281,7 @@
 
     if (ranked.length) {
       ytCandidateCache.set(meta.uri, { items: ranked, fetchedAt: Date.now() });
-      idbSetValue(`cand:${meta.uri}`, { items: ranked, at: Date.now() });
+      idbSetValue(`cand3:${meta.uri}`, { items: ranked, at: Date.now() });
     }
     return ranked;
   }
@@ -4529,6 +4741,9 @@
     loadDirectAudioCache();
     void restoreLastSessionOnStartup();
     console.log(`[play-unavailable] v${VERSION} loaded`);
+    if (window.__PU_DEBUG) {
+      window.__puMatch = { findYouTubeCandidates, scoreYouTubeCandidate, cleanTitleForQuery, normalizeText };
+    }
   }
 
   void init();
