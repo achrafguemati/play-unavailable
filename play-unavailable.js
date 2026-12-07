@@ -6,7 +6,7 @@
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.14.2";
+  const VERSION = "1.14.3";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const STORAGE_LAST_SESSION = "pu:lastSession:v1";
   const CONTEXT_TRACKS_TTL = 10 * 60 * 1000;
@@ -190,6 +190,17 @@
   function stemWord(word) {
     let s = String(word || "");
     if (s.length > 3 && s.startsWith("ال")) s = s.slice(2);
+    if (s.length > 4 && s.endsWith("ات")) s = s.slice(0, -2);
+    if (s.length > 3 && s.endsWith("ه")) s = s.slice(0, -1);
+    return s;
+  }
+
+  // Title matching only folds the plural/singular difference. The definite
+  // article stays significant here, otherwise "محقق كونان" would start
+  // matching "المحقق كونان" and could promote a lyrics montage.
+  function pluralStem(word) {
+    let s = String(word || "");
+    if (s.length > 4 && s.endsWith("ات")) s = s.slice(0, -2);
     if (s.length > 3 && s.endsWith("ه")) s = s.slice(0, -1);
     return s;
   }
@@ -342,6 +353,26 @@
       .replace(/\s+-\s+(?:remaster(?:ed)?|single version|album version|explicit|clean).*$/i, "")
       .replace(/\s+/g, " ")
       .trim();
+  }
+
+  // YouTube often uploads a theme under its singular name while Spotify uses
+  // the plural: "حكايات فرحان" on Spotify, "حكاية فرحان" on YouTube.
+  function singularizeArabicTitle(title) {
+    return String(title || "").replace(/([\u0600-\u06FF]{3,})ات(?=\s|$)/g, "$1ة");
+  }
+
+  // The candidate title names the same work even when one side uses a plural
+  // or another Arabic inflection. Extra words are handled separately by the
+  // theme cleanliness check.
+  function titleMatchesTarget(title, target) {
+    const t = normalizeText(title);
+    const g = normalizeText(target);
+    if (!g) return false;
+    if (t === g || t.startsWith(g + " ") || t.endsWith(" " + g)) return true;
+    const targetWords = g.split(" ").filter((w) => w.length >= 2);
+    if (!targetWords.length) return false;
+    const stems = new Set(t.split(" ").filter(Boolean).map(pluralStem));
+    return targetWords.every((w) => stems.has(pluralStem(w)));
   }
 
   function formatSeconds(sec) {
@@ -1139,17 +1170,130 @@
   ];
 
   function isWrongVersionTitle(title, targetTitle) {
-    const candidate = normalizeText(title);
+    const raw = String(title || "").toLowerCase();
     const target = normalizeText(targetTitle);
     for (const marker of WRONG_VERSION_MARKERS) {
       const norm = normalizeText(marker);
       if (!norm || target.includes(norm)) continue;
+      // Check the raw title: normalizeText drops whole bracketed groups such
+      // as "(Official Reaction)", which would hide the marker.
       const re = new RegExp(
-        `(?:^|\\s)${norm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:\\s|$)`
+        `(?:^|[^a-z0-9])${norm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:[^a-z0-9]|$)`
       );
-      if (re.test(candidate)) return true;
+      if (re.test(raw)) return true;
     }
     return false;
+  }
+
+  const THEME_CONTEXT_WORDS = new Set(
+    ["شاره", "بدايه", "مقدمه", "اغنيه", "opening", "intro", "theme", "soundtrack", "ost"].map(
+      (w) => normalizeText(w)
+    )
+  );
+
+  function hasThemeContext(title) {
+    const words = normalizeText(title).split(" ").filter(Boolean);
+    for (const word of words) {
+      if (THEME_CONTEXT_WORDS.has(word)) return true;
+      const stem = stemWord(word);
+      for (const marker of THEME_CONTEXT_WORDS) {
+        if (stemWord(marker) === stem) return true;
+      }
+    }
+    return false;
+  }
+
+  // Official/Topic/verified channels carry the real audio; fan reuploads often
+  // add an intro or replace the vocal. This is only a tiebreak, never a filter.
+  function isOfficialThemeChannel(candidate, meta) {
+    const channel = normalizeText(candidate.channel || candidate.uploader || "");
+    if (!channel) return false;
+    if (/(?:^|\s)topic$/.test(channel)) return true;
+    if (candidate.verified) return true;
+    const compact = channel.replace(/\s+/g, "");
+    return (meta.artists || [])
+      .map(normalizeText)
+      .some((artist) => artist && artist.replace(/\s+/g, "") === compact);
+  }
+
+  function durationNearTarget(candidate, meta, slackSec) {
+    const target = meta.durationMs ? Math.round(meta.durationMs / 1000) : 0;
+    if (!(target > 0) || !(candidate.duration > 0)) return true;
+    return Math.abs(candidate.duration - target) <= Math.max(slackSec, target * 0.4);
+  }
+
+  // Artist-run channels and Topic channels are the authoritative upload for a
+  // normal song. Verified channels are a weaker signal; lyrics/fan reuploads
+  // have neither.
+  function isArtistChannel(candidate, meta) {
+    const channel = normalizeText(candidate.channel || candidate.uploader || "");
+    if (!channel) return false;
+    const topic = /^(.*?)\s*-\s*topic$/.exec(channel);
+    const base = (topic ? topic[1] : channel).replace(/\s+/g, "");
+    if (!base) return false;
+    const artists = (meta.artists || []).map(normalizeText).filter(Boolean);
+    if (artists.some((artist) => artist.replace(/\s+/g, "") === base)) return true;
+    return Boolean(candidate.verified) && artists.some((artist) => artist && channel.includes(artist));
+  }
+
+  function candidateAuthority(candidate, meta) {
+    return isArtistChannel(candidate, meta) ? 2 : 0;
+  }
+
+  // A non-live Spotify track should not resolve to a concert/theatre upload
+  // just because it has more views. Tracks that ask for a live version are
+  // handled by the caller and stay allowed.
+  function isLiveVersionTitle(title) {
+    const raw = String(title || "").toLowerCase();
+    if (/(?:^|[^a-z])(?:live|concert)(?:[^a-z]|$)/.test(raw)) return true;
+    return /(?:^|[\s\-\[\(])(?:حفلة|حفله|لايف|مسرح)(?:[\s\]\)\-]|$)/.test(raw);
+  }
+
+  function targetAsksForLive(name) {
+    const raw = String(name || "").toLowerCase();
+    return (
+      /(?:^|[^a-z])(?:live|concert)(?:[^a-z]|$)/.test(raw) ||
+      /حفلة|حفله|لايف|مسرح/.test(raw)
+    );
+  }
+
+  // Normal songs are chosen by popularity: people want the upload others
+  // actually listen to, not a barely-viewed clone. An artist/Topic channel
+  // only gets a small edge when two uploads are similarly popular.
+  function pickAuthoritativeSong(entries, meta) {
+    let best = null;
+    let bestPopularity = -Infinity;
+    let bestAuthority = -1;
+    let bestScore = -Infinity;
+    let bestKey = null;
+    for (const entry of entries) {
+      const candidate = entry.candidate;
+      const authority = candidateAuthority(candidate, meta);
+      const views = Math.max(0, Number(candidate.views) || 0);
+      const popularity =
+        (views > 0 ? Math.log10(views + 1) : 0) + authority * 0.03;
+      const score = Number.isFinite(Number(candidate.score))
+        ? Number(candidate.score)
+        : 0;
+      const better =
+        popularity > bestPopularity ||
+        (popularity === bestPopularity &&
+          (authority > bestAuthority ||
+            (authority === bestAuthority &&
+              (score > bestScore ||
+                (score === bestScore &&
+                  (!bestKey ||
+                    entry.key[0] < bestKey[0] ||
+                    (entry.key[0] === bestKey[0] && entry.key[1] < bestKey[1])))))));
+      if (!best || better) {
+        best = candidate;
+        bestPopularity = popularity;
+        bestAuthority = authority;
+        bestScore = score;
+        bestKey = entry.key;
+      }
+    }
+    return best;
   }
 
   function pickFirstListSong(candidates, meta, preferArtist) {
@@ -1161,6 +1305,8 @@
     let firstKey = null;
     let firstClean = null;
     let firstCleanKey = null;
+    const cleans = [];
+    const normals = [];
     for (let i = 0; i < candidates.length; i++) {
       const candidate = candidates[i];
       if (candidate._titleMatched === false) continue;
@@ -1170,28 +1316,22 @@
       const extras = preferArtist
         ? []
         : extraThemeTitleWords(candidate.title, targetTitle, meta.artists, channelNorm);
-      const titleCompact = titleNorm.replace(/\s+/g, "");
-      const channelCompact = channelNorm.replace(/\s+/g, "");
-      const artistMatched = preferArtist && normArtists.some((artist) => {
-        const compactArtist = artist.replace(/\s+/g, "");
-        return (
-          titleNorm.includes(artist) ||
-          channelNorm.includes(artist) ||
-          titleCompact.includes(compactArtist) ||
-          channelCompact.includes(compactArtist)
+      // The artist must lead the title or the channel: "Amon - Let It Go"
+      // matches, but "Let It Go by Morissette Amon" is another artist.
+      const artistLeads = (text) =>
+        normArtists.some(
+          (artist) => text === artist || text.startsWith(artist + " ")
         );
-      });
+      const artistMatched = preferArtist && (artistLeads(titleNorm) || artistLeads(channelNorm));
       // A normal song must name its artist and its title: that keeps a
       // same-titled song by someone else out of the pick. A theme upload can
       // instead be titled like the show itself, or marked as a song.
       if (preferArtist) {
         if (!artistMatched) continue;
-      } else if (
-        !isSongUpload(candidate) &&
-        titleNorm !== targetTitle &&
-        !titleNorm.startsWith(targetTitle + " ") &&
-        !titleNorm.endsWith(" " + targetTitle)
-      ) {
+      } else if (!isSongUpload(candidate) && !titleMatchesTarget(titleNorm, targetTitle)) {
+        continue;
+      }
+      if (preferArtist && !targetAsksForLive(meta.name) && isLiveVersionTitle(candidate.title)) {
         continue;
       }
       if (isClipUpload(candidate, targetTitle)) continue;
@@ -1213,17 +1353,50 @@
         firstKey = key;
         first = candidate;
       }
+      if (preferArtist) {
+        normals.push({ candidate, key });
+      }
       // A base theme may be uploaded with an instalment suffix, but a title
       // that names a different song/show must not be trusted just because
       // YouTube ranked it first.
-      if (!preferArtist && extras.length === 0 &&
-          (!firstCleanKey || key[0] < firstCleanKey[0] ||
-            (key[0] === firstCleanKey[0] && key[1] < firstCleanKey[1]))) {
-        firstCleanKey = key;
-        firstClean = candidate;
+      if (!preferArtist && extras.length === 0) {
+        cleans.push({ candidate, key });
+        if (!firstCleanKey || key[0] < firstCleanKey[0] ||
+            (key[0] === firstCleanKey[0] && key[1] < firstCleanKey[1])) {
+          firstCleanKey = key;
+          firstClean = candidate;
+        }
       }
     }
-    return firstClean || first;
+
+    let selected = firstClean || first;
+    if (preferArtist && normals.length) {
+      selected = pickAuthoritativeSong(normals, meta) || selected;
+    }
+    if (!preferArtist && selected && cleans.length && !isOfficialThemeChannel(selected, meta)) {
+      cleans.sort((a, b) => a.key[0] - b.key[0] || a.key[1] - b.key[1]);
+      // A title that says "شارة"/"opening" is the actual theme; a bare show
+      // name may be a clip. Stay inside the same top window.
+      const near = cleans.slice(0, 4);
+      const contextPick = near.find(
+        (entry) =>
+          hasThemeContext(entry.candidate.title) &&
+          durationNearTarget(entry.candidate, meta, 30)
+      );
+      if (contextPick) selected = contextPick.candidate;
+      // A clean official upload of exactly this song, near the Spotify
+      // length, beats a fan reupload even when it ranks a little lower.
+      if (!isOfficialThemeChannel(selected, meta)) {
+        const official = cleans.find(
+          (entry) =>
+            isOfficialThemeChannel(entry.candidate, meta) &&
+            normalizeText(entry.candidate.title) === targetTitle &&
+            durationNearTarget(entry.candidate, meta, 15)
+        );
+        if (official) selected = official.candidate;
+      }
+    }
+    return selected;
   }
 
   function scoreYouTubeCandidate(cand, meta) {
@@ -1244,6 +1417,7 @@
     else if (targetDurSec > 0 && targetDurSec < 480 && cand.duration > 900) score -= 140;
 
     let titleMatched = true;
+    const candStems = new Set(normCandTitle.split(" ").filter(Boolean).map(stemWord));
     if (targetTitle) {
       if (normCandTitle === targetTitle) score += 80;
       else if (
@@ -1251,6 +1425,8 @@
         (spacelessTargetTitle.length >= 4 && spacelessCandTitle.includes(spacelessTargetTitle))
       ) {
         score += 65;
+      } else if (titleMatchesTarget(normCandTitle, targetTitle)) {
+        score += 55;
       } else {
         // Compare whole words, never substrings: short words like "el" would
         // otherwise match inside unrelated words (e.g. "officiel") and let
@@ -1260,7 +1436,7 @@
         const countWord = (w) =>
           new RegExp(`(?:^|\\s)${w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:\\s|$)`).test(
             normCandTitle
-          );
+          ) || candStems.has(stemWord(w));
         const hits = words.filter(countWord).length;
         const strongHits = strongWords.filter(countWord).length;
         const denom = strongWords.length || words.length;
@@ -1405,7 +1581,7 @@
     if (memCached?.items?.length && Date.now() - (Number(memCached.fetchedAt) || 0) < YT_CANDIDATES_TTL) {
       return memCached.items;
     }
-    const idbCached = await idbGetValue(`cand8:${meta.uri}`).catch(() => null);
+    const idbCached = await idbGetValue(`cand9:${meta.uri}`).catch(() => null);
     if (idbCached?.items?.length && Date.now() - (idbCached.at || 0) < YT_CANDIDATES_TTL) {
       ytCandidateCache.set(meta.uri, { items: idbCached.items, fetchedAt: Date.now() });
       return idbCached.items;
@@ -1420,6 +1596,14 @@
     const artistsText = (meta.artists || []).slice(0, 2).join(" ").trim();
     const primaryArtist = meta.artists?.[0] || "";
     const queries = [rawQuery];
+    const bareQueries = new Set(queries);
+    // YouTube often uses the singular form for a theme, while Spotify uses the
+    // plural. Keep the original query too; the extra variant only adds options.
+    const singular = singularizeArabicTitle(rawQuery);
+    if (singular !== rawQuery) {
+      queries.push(singular);
+      bareQueries.add(singular);
+    }
     if (
       artistsText &&
       primaryArtist &&
@@ -1455,7 +1639,7 @@
 
     await Promise.all(
       queries.map(async (qStr) => {
-        const isBare = qStr === queries[0];
+        const isBare = bareQueries.has(qStr);
         const settled = await Promise.allSettled(providers.map((fn) => fn(qStr)));
         for (const r of settled) {
           if (r.status === "fulfilled") merge(r.value, isBare);
@@ -1483,7 +1667,7 @@
 
     if (ranked.length) {
       ytCandidateCache.set(meta.uri, { items: ranked, fetchedAt: Date.now() });
-      idbSetValue(`cand8:${meta.uri}`, { items: ranked, at: Date.now() });
+      idbSetValue(`cand9:${meta.uri}`, { items: ranked, at: Date.now() });
     }
     return ranked;
   }
