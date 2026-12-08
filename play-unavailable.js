@@ -6,7 +6,7 @@
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.15.2";
+  const VERSION = "1.15.3";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const STORAGE_LAST_SESSION = "pu:lastSession:v1";
   const CONTEXT_TRACKS_TTL = 10 * 60 * 1000;
@@ -37,8 +37,10 @@
     "https://api.piped.private.coffee",
     "https://pipedapi.ducks.party",
   ];
+  // Only public instance that currently serves the API with CORS. It is a
+  // fallback tier: Piped answers first, this host only when Piped is empty.
   const INVIDIOUS_INSTANCES = [
-    "https://invidious.f5.si",
+    "https://yt.chocolatemoo53.com",
   ];
   // A provider that just failed is skipped for a while instead of costing every
   // search another timeout. Its results were empty anyway, so skipping it does
@@ -46,8 +48,9 @@
   const PROVIDER_REST_MS = 5 * 60 * 1000;
   const PROVIDER_REST_SHORT_MS = 60 * 1000;
   const providerRest = new Map();
-  const INVIDIOUS_REST_MS = 10 * 60 * 1000;
+  const INVIDIOUS_REST_MS = 60 * 1000;
   const invidiousRest = new Map();
+  const invidiousOkAt = new Map();
 
   // The official Spacetoon channel's auto-generated "Songs" playlist. The
   // search providers often hide these uploads (geo/region dependent), yet they
@@ -269,6 +272,11 @@
   let barMirrors = null;
   let playbackMode = "none"; // "none" | "audio" | "iframe"
   let audioEl = null;
+// A CORS-enabled element is needed for the Web Audio meter, but a direct
+// googlevideo URL refuses to load when CORS is requested. The two cases need
+// separate elements: a media element that has fed a Web Audio graph can never
+// play a non-CORS source afterwards.
+let audioElCors = true;
   let audioStream = null;
   let audioLoadSeq = 0;
   let audioEngineMode = "none"; // "native" | "mse"
@@ -1100,7 +1108,16 @@
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
       const res = await fetch(url, { signal: ctrl.signal });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) {
+        const error = new Error(`HTTP ${res.status}`);
+        // Callers use `status` to tell "the host answered" from "the host is
+        // dead"; a 5xx for one video does not mean the instance is broken.
+        error.status = res.status;
+        try {
+          error.payload = (await res.text()).slice(0, 300);
+        } catch {}
+        throw error;
+      }
       return await res.json();
     } finally {
       clearTimeout(timer);
@@ -3555,6 +3572,18 @@
     return Date.now() - Number(entry.fetchedAt || 0) < DIRECT_AUDIO_TTL;
   }
 
+  // Older cache entries predate the `proxied` flag; infer it from the host so
+  // a restored URL still lands on the right element.
+  function streamIsProxied(info) {
+    if (!info) return false;
+    if (typeof info.proxied === "boolean") return info.proxied;
+    try {
+      return !/googlevideo\.com$/i.test(new URL(info.url).hostname);
+    } catch {
+      return false;
+    }
+  }
+
   function invidiousInstances() {
     const now = Date.now();
     const list = INVIDIOUS_INSTANCES.filter((base) => (invidiousRest.get(base) || 0) <= now);
@@ -3603,18 +3632,25 @@
     // instantly so the YouTube embed takes over instead of leaving silence.
     if (!invidiousInstances().length) return null;
 
-    const fromInstance = async (baseUrl) => {
-      // local=true returns proxied stream URLs on the instance host: CORS-safe,
-      // range-friendly, and immune to the googlevideo IP mismatch 403s.
+    const fromInstance = async (baseUrl, local) => {
+      // local=true asks the instance to proxy the media: CORS-clean and
+      // range-friendly, but many instances answer 403 or 500 today. The plain
+      // call returns signed googlevideo URLs, which the browser can play
+      // natively as long as the element does not request CORS.
       const data = await fetchJsonWithTimeout(
-        `${baseUrl}/api/v1/videos/${encodeURIComponent(videoId)}?local=true`,
+        `${baseUrl}/api/v1/videos/${encodeURIComponent(videoId)}${local ? "?local=true" : ""}`,
         3000
       );
       const formats = Array.isArray(data?.adaptiveFormats) ? data.adaptiveFormats : [];
       const audios = formats
         .filter((f) => f?.url && /audio\//i.test(String(f.type || f.mimeType || "")))
         .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0));
-      if (!audios.length) throw new Error("No audio stream");
+      if (!audios.length) {
+        // The host answered; this upload simply has no audio track here.
+        const error = new Error("No audio stream");
+        error.status = 200;
+        throw error;
+      }
       // YouTube's best music audio is Opus itag 251 (~160 kbps VBR). Never
       // upsample: take the highest genuine bitrate the upload offers.
       const picked =
@@ -3626,8 +3662,16 @@
       // signed URL. Reject it here so callers try a fresh instance instead of
       // failing later in the media element.
       if (expireAt && expireAt < Date.now() + 30 * 1000) {
-        throw new Error("Expired stream URL");
+        const error = new Error("Expired stream URL");
+        error.status = 200;
+        throw error;
       }
+      let proxied = Boolean(local);
+      try {
+        // Trust the URL over the flag: some instances return googlevideo links
+        // even when a proxy was requested.
+        proxied = !/googlevideo\.com$/i.test(new URL(picked.url).hostname);
+      } catch {}
       return {
         videoId,
         url: picked.url,
@@ -3639,27 +3683,36 @@
         contentLength: Number(picked.contentLength) || 0,
         fetchedAt: Date.now(),
         expireAt,
+        proxied,
       };
     };
 
     const attemptInstance = async (baseUrl) => {
       let lastError = null;
-      for (let attempt = 0; attempt < 2; attempt++) {
+      // Direct first: it is what plays today. The proxied variant is only a
+      // rescue for instances whose direct URLs are IP-bound or missing.
+      for (const local of [false, true]) {
         try {
-          const result = await fromInstance(baseUrl);
+          const result = await fromInstance(baseUrl, local);
           invidiousRest.delete(baseUrl);
+          invidiousOkAt.set(baseUrl, Date.now());
           return result;
         } catch (error) {
           lastError = error;
+          // A host that answered is alive; a 5xx is about one video, and the
+          // proxied variant cannot fix that. Stop wasting a second attempt.
+          if (error?.status) break;
           // A host that does not answer within the timeout will not answer in
           // the next 400 ms either; skip the retry so the embed starts at once.
           if (error?.name === "AbortError") break;
-          if (attempt === 0) await new Promise((r) => setTimeout(r, 400));
         }
       }
-      // A dead instance used to cost 16 s of silence per track; park it so
-      // playback reaches the embed immediately, then retry after the rest.
-      invidiousRest.set(baseUrl, Date.now() + INVIDIOUS_REST_MS);
+      // Bench a host only when it looks dead: no answer at all, and no recent
+      // success. Parking on a single slow video used to silence every track
+      // for ten minutes.
+      if (!lastError?.status && Date.now() - (invidiousOkAt.get(baseUrl) || 0) > 60 * 1000) {
+        invidiousRest.set(baseUrl, Date.now() + INVIDIOUS_REST_MS);
+      }
       throw lastError || new Error("No video data");
     };
 
@@ -3849,6 +3902,12 @@
         loadNoCookieIframe(cand, at);
         return;
       }
+      // A direct stream cannot use the chunked engine, so a second failure
+      // means the upload itself is unusable here.
+      if (!streamIsProxied(info) && stage > 0) {
+        loadNoCookieIframe(cand, at);
+        return;
+      }
       // First retry: refresh the signed URL and try the fast native engine
       // again. Second retry: fall back to the chunked MediaSource engine.
       if (stage === 0) {
@@ -3933,6 +3992,11 @@
     // Anything else is handed to the iframe path instead of corrupting audio.
     if (streamInfo.mime && !/webm|opus/i.test(streamInfo.mime)) {
       throw new Error("Unsupported MSE container");
+    }
+    // MediaSource needs a CORS-readable body; a direct googlevideo URL cannot
+    // be fetched at all, so this engine can only serve proxied streams.
+    if (!streamIsProxied(streamInfo)) {
+      throw new Error("Direct stream cannot be chunked");
     }
     try {
       a.pause();
@@ -4202,7 +4266,8 @@
   function ensureAudioGraph() {
     if (audioGraphFailed) return null;
     if (audioGraph) return audioGraph;
-    if (!audioEl) return null;
+    // A non-CORS element cannot feed a graph; it plays straight to the output.
+    if (!audioEl || !audioElCors) return null;
     try {
       const Ctx = window.AudioContext || window.webkitAudioContext;
       if (!Ctx) {
@@ -4282,7 +4347,9 @@
 
     const isMutedNow = muted || rawFrac <= 0;
     const sliderGain = rawFrac <= 0 ? 0 : Math.pow(rawFrac, 2);
-    const trackGain = spotifyNormEnabled ? Math.pow(10, loudnessGainDb / 20) : 1;
+    // Track gain is only meaningful when the meter can measure this element;
+    // a direct (non-CORS) stream is played at the slider level alone.
+    const trackGain = audioElCors && spotifyNormEnabled ? Math.pow(10, loudnessGainDb / 20) : 1;
     const target = isMutedNow ? 0 : Math.max(0, Math.min(2, sliderGain * trackGain));
 
     const graph = ensureAudioGraph();
@@ -4420,7 +4487,7 @@
       audioEl?.remove();
     } catch {}
     audioEl = null;
-    ensureAudioEl();
+    ensureAudioEl(false);
     ytPlaying = wasPlaying;
     pendingStartSec = at;
     const cand = activeSession?.candidates?.[activeSession.candIndex];
@@ -4432,9 +4499,14 @@
   }
 
   async function startNativeAudio(streamInfo, startAt, seq) {
-    const a = ensureAudioEl();
+    // A proxied URL is CORS-clean and can feed the loudness graph. A direct
+    // googlevideo URL must stay a plain element.
+    const a = ensureAudioEl(streamIsProxied(streamInfo));
     resetAudioStream();
     audioEngineMode = "native";
+    // The meter belongs to the previous element; it is restarted below only
+    // when this element can feed the graph.
+    stopLoudnessMeter();
     nativeStreamRestored = Boolean(streamInfo.restored);
     try {
       a.pause();
@@ -4475,10 +4547,14 @@
     lastProgressAdvanceAt = Date.now();
     seekLockUntil = Date.now() + 400;
     syncSpotifyVolumeToYt(true);
-    resumeAudioGraph();
-    startLoudnessMeter(
-      streamInfo.videoId || activeSession?.candidates?.[activeSession.candIndex]?.videoId
-    );
+    if (audioElCors) {
+      // Loudness normalisation needs to read the samples, which a direct
+      // googlevideo stream does not allow.
+      resumeAudioGraph();
+      startLoudnessMeter(
+        streamInfo.videoId || activeSession?.candidates?.[activeSession.candIndex]?.videoId
+      );
+    }
     if (ytPlaying) {
       try {
         await a.play();
@@ -4492,13 +4568,29 @@
     });
   }
 
-  function ensureAudioEl() {
-    if (audioEl) return audioEl;
+  function ensureAudioEl(cors = true) {
+    if (audioEl && audioElCors === cors) return audioEl;
+    if (audioEl) {
+      // Reusing an element across modes is unsafe: a CORS element stays bound
+      // to its audio graph, and a plain element cannot feed one.
+      try {
+        audioEl.pause();
+        audioEl.removeAttribute("src");
+        audioEl.load();
+        audioEl.remove();
+      } catch {}
+      audioEl = null;
+      // The old graph is bound to the element just removed; a stale graph
+      // would leave the replacement element silent.
+      destroyAudioGraph();
+    }
     const a = document.createElement("audio");
     a.preload = "auto";
     a.style.display = "none";
-    // Needed for the Web Audio meter and for CORS-clean media requests.
-    a.crossOrigin = "anonymous";
+    // Direct googlevideo URLs carry no Access-Control-Allow-Origin header, so
+    // asking for CORS makes the element refuse them outright.
+    if (cors) a.crossOrigin = "anonymous";
+    audioElCors = cors;
 
     a.addEventListener("loadedmetadata", () => {
       if (playbackMode !== "audio" || !activeSession) return;
@@ -4772,6 +4864,12 @@
           if (streamInfo.restored) {
             directAudioCache.delete(cand.videoId);
             saveDirectAudioCache();
+            loadNoCookieIframe(cand, startAt);
+            return;
+          }
+          // MediaSource cannot read a direct googlevideo URL, so the chunked
+          // retry would only waste another start-up window.
+          if (!streamIsProxied(streamInfo)) {
             loadNoCookieIframe(cand, startAt);
             return;
           }
@@ -6322,6 +6420,8 @@
       };
       window.__puEngine = () => ({
         mode: audioEngineMode,
+        corsEl: audioElCors,
+        proxied: audioStream ? streamIsProxied(audioStream.info) : null,
         graph: Boolean(audioGraph),
         graphFailed: audioGraphFailed,
         graphState: audioGraph?.ctx?.state || null,
