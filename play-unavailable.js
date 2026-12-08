@@ -6,7 +6,7 @@
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.15.3";
+  const VERSION = "1.15.4";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const STORAGE_LAST_SESSION = "pu:lastSession:v1";
   const CONTEXT_TRACKS_TTL = 10 * 60 * 1000;
@@ -3689,9 +3689,12 @@ let audioElCors = true;
 
     const attemptInstance = async (baseUrl) => {
       let lastError = null;
-      // Direct first: it is what plays today. The proxied variant is only a
-      // rescue for instances whose direct URLs are IP-bound or missing.
-      for (const local of [false, true]) {
+      // Proxied first: the instance serves the bytes itself, so the URL is
+      // bound to the instance (not our IP), carries CORS headers, supports
+      // ranges and lets the loudness graph read the samples. Direct
+      // googlevideo links are signed for the instance's IP and stall or 403
+      // intermittently, so they are only a fallback.
+      for (const local of [true, false]) {
         try {
           const result = await fromInstance(baseUrl, local);
           invidiousRest.delete(baseUrl);
@@ -3699,9 +3702,9 @@ let audioElCors = true;
           return result;
         } catch (error) {
           lastError = error;
-          // A host that answered is alive; a 5xx is about one video, and the
-          // proxied variant cannot fix that. Stop wasting a second attempt.
-          if (error?.status) break;
+          // A proxied URL can fail for one video while the plain call still
+          // returns playable links; try the other mode before giving up.
+          if (local) continue;
           // A host that does not answer within the timeout will not answer in
           // the next 400 ms either; skip the retry so the embed starts at once.
           if (error?.name === "AbortError") break;
