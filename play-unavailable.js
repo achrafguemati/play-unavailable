@@ -6,7 +6,7 @@
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.15.4";
+  const VERSION = "1.16.0";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const STORAGE_LAST_SESSION = "pu:lastSession:v1";
   const CONTEXT_TRACKS_TTL = 10 * 60 * 1000;
@@ -51,6 +51,11 @@
   const INVIDIOUS_REST_MS = 60 * 1000;
   const invidiousRest = new Map();
   const invidiousOkAt = new Map();
+  // Consecutive failures per host. A dead host used to be retried every minute
+  // and cost every play a three second timeout; the count lets the rest grow
+  // (60 s, 3 min, 9 min, capped at 30 min) and collapse back to zero on the
+  // first success.
+  const invidiousFailCount = new Map();
 
   // The official Spacetoon channel's auto-generated "Songs" playlist. The
   // search providers often hide these uploads (geo/region dependent), yet they
@@ -1338,6 +1343,17 @@ let audioElCors = true;
   // uploads: whatever the list shows first is the version people mean. A
   // specific instalment track keeps the normal scoring so that part wins.
   const PART_MARKER_RE = /الجز|الموسم|موسم|season|part/i;
+  // "شارة النهاية" is a different song from "شارة البداية", yet normalisation
+  // drops both labels and leaves the show name, so the ending theme used to
+  // beat the real opening. Keep the two editions apart unless the Spotify
+  // title names the same one.
+  const ENDING_EDITION_RE = /(?:^|\s)(?:النهايه|نهايه|نهاية|النهاية|ending|end)(?:\s|$)/i;
+
+  function hasMismatchedEdition(title, targetTitle) {
+    const cand = normalizeText(title);
+    const target = normalizeText(targetTitle);
+    return ENDING_EDITION_RE.test(cand) && !ENDING_EDITION_RE.test(target);
+  }
 
   function hasMarker(text, markers) {
     for (const marker of markers) {
@@ -1879,6 +1895,8 @@ let audioElCors = true;
           durationNearTarget(candidate, meta, 25) &&
           (titleMatchesTarget(candidate.title, targetTitle) ||
             (isOfficialThemeArtist(candidate) && sharesThemeHeadline(candidate, targetTitle))) &&
+          // The closing theme shares the show name but is a different song.
+          !hasMismatchedEdition(candidate.title, targetTitle) &&
           // A part/season label disqualifies a fan upload, but the official
           // Spacetoon channel is still the reference for the show. It is ranked
           // below an exact-version upload instead of being dropped.
@@ -2008,6 +2026,13 @@ let audioElCors = true;
       score -= 150;
     }
 
+    // The closing theme is a different song from the opening, even when both
+    // reduce to the same show name.
+    if (hasMismatchedEdition(cand.title, targetTitle)) {
+      score -= 220;
+      titleMatched = false;
+    }
+
     // Reward uploads that clearly present themselves as a song/theme.
     for (const song of SONG_MARKERS) {
       const marker = normalizeText(song);
@@ -2072,6 +2097,7 @@ let audioElCors = true;
     // channel is authoritative and the headline word is present.
     if (
       !titleMatched &&
+      !hasMismatchedEdition(cand.title, targetTitle) &&
       isThemeTrack(meta) &&
       isOfficialThemeArtist(cand) &&
       sharesThemeHeadline(cand, targetTitle)
@@ -2199,6 +2225,7 @@ let audioElCors = true;
         if (!titleMatchesTarget(candidate.title, targetTitle)) return false;
         if (isClipUpload(candidate, targetTitle)) return false;
         if (isThemeCoverUpload(candidate)) return false;
+        if (hasMismatchedEdition(candidate.title, targetTitle)) return false;
         if (extraThemeTitleWords(candidate.title, targetTitle, meta.artists || []).length) {
           return false;
         }
@@ -2249,7 +2276,10 @@ let audioElCors = true;
     // below declines to choose) still plays the right official upload.
     const catalogPicks = ranked.filter((c) => c.catalog);
     if (catalogPicks.length) {
-      catalogPicks.sort((a, b) => (Number(b.views) || 0) - (Number(a.views) || 0));
+      // Rank the official uploads by the same score as everyone else. Sorting
+      // them by raw views let a high-view upload of another song (for example
+      // an ending theme) lead the whole list.
+      catalogPicks.sort((a, b) => b.score - a.score || (Number(b.views) || 0) - (Number(a.views) || 0));
       ranked = [...catalogPicks, ...ranked.filter((c) => !c.catalog)];
     }
 
@@ -3620,10 +3650,34 @@ let audioElCors = true;
       .catch(() => {});
   }
 
-  async function resolveDirectAudioStream(videoId) {
+  // One media lookup at a time: the public instance runs on a small database
+  // pool, and firing the play plus two prefetches at once made it answer
+  // "Could not check out a connection" and then time out for everyone.
+  let streamResolveChain = Promise.resolve();
+  let streamResolveActive = 0;
+  function queueStreamResolve(task) {
+    const run = streamResolveChain.then(task, task);
+    streamResolveActive++;
+    const done = () => {
+      streamResolveActive = Math.max(0, streamResolveActive - 1);
+    };
+    run.then(done, done);
+    streamResolveChain = run.catch(() => {});
+    return run;
+  }
+
+  async function resolveDirectAudioStream(videoId, options = {}) {
+    const background = Boolean(options.background);
     const cached = directAudioCache.get(videoId);
     debugLog("resolve", { videoId, cached: Boolean(cached), instances: invidiousInstances().length });
-    if (cached && streamEntryValid(cached)) return cached;
+    if (cached && streamEntryValid(cached)) {
+      // A cached URL proves its host was healthy recently; remember that so a
+      // slow prefetch cannot bench a working instance.
+      try {
+        invidiousOkAt.set(new URL(cached.url).origin, Date.now());
+      } catch {}
+      return cached;
+    }
     if (cached) directAudioCache.delete(videoId);
 
     const failedUntil = directAudioFailures.get(videoId) || 0;
@@ -3699,28 +3753,44 @@ let audioElCors = true;
           const result = await fromInstance(baseUrl, local);
           invidiousRest.delete(baseUrl);
           invidiousOkAt.set(baseUrl, Date.now());
+          invidiousFailCount.delete(baseUrl);
           return result;
         } catch (error) {
           lastError = error;
-          // A proxied URL can fail for one video while the plain call still
-          // returns playable links; try the other mode before giving up.
-          if (local) continue;
-          // A host that does not answer within the timeout will not answer in
-          // the next 400 ms either; skip the retry so the embed starts at once.
+          // A timeout means the host did not answer at all. The plain call
+          // would hit the same dead host, so skip it: waiting twice used to
+          // cost six seconds before the embed could start.
           if (error?.name === "AbortError") break;
+          // The host answered but has no proxied media for this video; the
+          // plain call may still return playable links.
+          if (local) continue;
         }
       }
-      // Bench a host only when it looks dead: no answer at all, and no recent
-      // success. Parking on a single slow video used to silence every track
-      // for ten minutes.
-      if (!lastError?.status && Date.now() - (invidiousOkAt.get(baseUrl) || 0) > 60 * 1000) {
+      // A host that does not answer is benched with a growing rest so a long
+      // outage stops costing every play a timeout. A host that answers but
+      // fails on individual videos is only benched after repeated failures:
+      // one broken upload does not mean the instance is down.
+      const fails = (invidiousFailCount.get(baseUrl) || 0) + 1;
+      invidiousFailCount.set(baseUrl, fails);
+      // A host that answered a moment ago is slow, not dead. Benching it after
+      // one slow prefetch used to silence playback for a whole minute.
+      const recentlyOk = Date.now() - (invidiousOkAt.get(baseUrl) || 0) < 2 * 60 * 1000;
+      // A failed prefetch says nothing about the host: the next track may be a
+      // video it simply cannot serve. Only a foreground play may bench it.
+      if (!background && !lastError?.status && !recentlyOk) {
+        const wait = Math.min(INVIDIOUS_REST_MS * Math.pow(3, fails - 1), 30 * 60 * 1000);
+        invidiousRest.set(baseUrl, Date.now() + wait);
+        debugLog("stream host rest", { baseUrl, fails, waitMs: wait });
+      } else if (!background && lastError?.status && fails >= 3) {
         invidiousRest.set(baseUrl, Date.now() + INVIDIOUS_REST_MS);
       }
       throw lastError || new Error("No video data");
     };
 
     try {
-      const res = await Promise.any(invidiousInstances().map(attemptInstance));
+      const res = await queueStreamResolve(() =>
+        Promise.any(invidiousInstances().map(attemptInstance))
+      );
       directAudioCache.set(videoId, res);
       saveDirectAudioCache();
       return res;
@@ -5512,7 +5582,7 @@ let audioElCors = true;
           const cands = await findYouTubeCandidates(meta).catch(() => []);
           const top = cands.find((c) => !failedVideoIds.has(c.videoId)) || cands[0];
           if (!top?.videoId) continue;
-          const info = await resolveDirectAudioStream(top.videoId).catch(() => null);
+          const info = await resolveDirectAudioStream(top.videoId, { background: true }).catch(() => null);
           if (info?.url) prefetchMediaCache(info);
         }
       } finally {
@@ -5562,12 +5632,14 @@ let audioElCors = true;
   }
 
   function warmCandidateStreams(candidates, fromIndex) {
+    // Never compete with the track that is starting right now.
+    if (streamResolveActive > 0) return;
     for (let i = fromIndex + 1; i < Math.min(candidates.length, fromIndex + 3); i++) {
       const videoId = candidates[i]?.videoId;
       if (!videoId) continue;
       if (directAudioCache.has(videoId)) continue;
       if ((directAudioFailures.get(videoId) || 0) > Date.now()) continue;
-      void resolveDirectAudioStream(videoId).catch(() => {});
+      void resolveDirectAudioStream(videoId, { background: true }).catch(() => {});
     }
   }
 
@@ -6384,6 +6456,19 @@ let audioElCors = true;
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "hidden") persistLastSession(true);
     });
+
+    // Warm the embed origin while Spotify is idle. When the direct-audio host
+    // is down the embed is the fallback, and DNS + TLS to YouTube used to be
+    // part of its start-up time.
+    for (const href of ["https://www.youtube-nocookie.com", "https://www.youtube.com"]) {
+      try {
+        const link = document.createElement("link");
+        link.rel = "preconnect";
+        link.href = href;
+        link.crossOrigin = "";
+        document.head.appendChild(link);
+      } catch {}
+    }
 
     attachDomListeners();
     registerContextMenu();
