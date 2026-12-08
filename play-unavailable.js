@@ -6,7 +6,7 @@
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.15.1";
+  const VERSION = "1.15.2";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const STORAGE_LAST_SESSION = "pu:lastSession:v1";
   const CONTEXT_TRACKS_TTL = 10 * 60 * 1000;
@@ -272,6 +272,9 @@
   let audioStream = null;
   let audioLoadSeq = 0;
   let audioEngineMode = "none"; // "native" | "mse"
+  // True while the native element is playing a URL restored from an earlier
+  // run. Those are the most likely to stall, so they get a short leash.
+  let nativeStreamRestored = false;
   let audioGraph = null;
   let audioGraphFailed = false;
   let audioGraphSilentSince = 0;
@@ -3422,7 +3425,13 @@
         // window) before declaring it stalled; once it has started, 4-5 s is
         // a real stall.
         const startupGrace =
-          audioEngineMode === "native" ? 7000 : audioStream && !audioStream.started ? 12000 : 4000;
+          audioEngineMode === "native"
+            ? nativeStreamRestored
+              ? 3000
+              : 7000
+            : audioStream && !audioStream.started
+              ? 12000
+              : 4000;
         if (
           (!ytReady && idleSinceLoad > startupGrace) ||
           (idleSinceAdvance > Math.max(startupGrace, 5000) && !isSeeking)
@@ -3430,6 +3439,13 @@
           if (curCand) {
             if (curCand.videoId) {
               directAudioFailures.set(curCand.videoId, Date.now() + 10 * 60 * 1000);
+              // A URL carried over from the last run that stalls is not worth
+              // keeping: resolve a fresh one next time instead of stalling
+              // again, and let the embed play now.
+              if (nativeStreamRestored) {
+                directAudioCache.delete(curCand.videoId);
+                saveDirectAudioCache();
+              }
             }
             loadNoCookieIframe(curCand, Math.floor(ytCurrentTime || pendingStartSec || 0));
           }
@@ -3488,7 +3504,7 @@
         if (!Array.isArray(entry) || entry.length !== 2) continue;
         const [videoId, info] = entry;
         if (!videoId || !streamEntryValid(info)) continue;
-        directAudioCache.set(videoId, info);
+        directAudioCache.set(videoId, { ...info, restored: true });
       }
     } catch {}
   }
@@ -3501,7 +3517,7 @@
         if (!Array.isArray(entry) || entry.length !== 2) continue;
         const [videoId, info] = entry;
         if (!videoId || !streamEntryValid(info)) continue;
-        if (!directAudioCache.has(videoId)) directAudioCache.set(videoId, info);
+        if (!directAudioCache.has(videoId)) directAudioCache.set(videoId, { ...info, restored: true });
       }
       debugLog("stream cache restored", { size: directAudioCache.size });
     } catch {}
@@ -3911,6 +3927,7 @@
     const a = ensureAudioEl();
     resetAudioStream();
     audioEngineMode = "mse";
+    nativeStreamRestored = false;
     stopLoudnessMeter();
     // The chunked engine only understands WebM/Opus (it parses clusters).
     // Anything else is handed to the iframe path instead of corrupting audio.
@@ -4418,6 +4435,7 @@
     const a = ensureAudioEl();
     resetAudioStream();
     audioEngineMode = "native";
+    nativeStreamRestored = Boolean(streamInfo.restored);
     try {
       a.pause();
     } catch {}
@@ -4428,11 +4446,15 @@
     a.src = streamInfo.url;
     a.load();
 
+    // A URL restored from the last run is only a guess: the host may have
+    // rotated it out. Give it a short window and hand over to the embed
+    // instead of leaving the user in silence for seconds.
+    const metadataWaitMs = streamInfo.restored ? 2500 : 6000;
     const loaded = await Promise.race([
       new Promise((resolve) =>
         a.addEventListener("loadedmetadata", () => resolve(true), { once: true })
       ),
-      new Promise((resolve) => setTimeout(() => resolve(false), 6000)),
+      new Promise((resolve) => setTimeout(() => resolve(false), metadataWaitMs)),
     ]);
     if (seq !== audioLoadSeq || !activeSession) return;
     if (!loaded) throw new Error("Native audio did not load");
@@ -4744,6 +4766,15 @@
         void startNativeAudio(streamInfo, startAt, mySeq).catch((error) => {
           if (mySeq !== audioLoadSeq || !activeSession) return;
           debugLog("native failed", { error: String(error?.message || error) });
+          // A restored URL that will not load is the problem, not the engine:
+          // drop it and let the embed play instead of spending more seconds on
+          // a second engine pointed at the same dead URL.
+          if (streamInfo.restored) {
+            directAudioCache.delete(cand.videoId);
+            saveDirectAudioCache();
+            loadNoCookieIframe(cand, startAt);
+            return;
+          }
           void startChunkedAudio(streamInfo, startAt, mySeq).catch(() => {
             if (mySeq !== audioLoadSeq || !activeSession) return;
             audioEngineMode = "mse";
